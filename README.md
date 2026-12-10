@@ -1,7 +1,7 @@
 # ⚡ Mantis CR Ultra Search & AI Hub
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.6-blue.svg?style=for-the-badge" alt="Version 1.0.6" />
+  <img src="https://img.shields.io/badge/version-1.0.8-blue.svg?style=for-the-badge" alt="Version 1.0.8" />
   <img src="https://img.shields.io/badge/ClearCase-Web%20Diff-brightgreen.svg?style=for-the-badge" alt="ClearCase Web Diff" />
   <img src="https://img.shields.io/badge/Dataset-Background%20Auto%20Indexer-emerald.svg?style=for-the-badge" alt="Background Diff Indexer" />
   <img src="https://img.shields.io/badge/Cross%20CR-Code%20Comparison-purple.svg?style=for-the-badge" alt="Cross CR Comparison" />
@@ -92,6 +92,29 @@
 
 ---
 
+### 11. 🌳 VOB 계보도 트리 (VOB Lineage Tree)
+> Mantis의 `VOB 생성` 레코드에서 **기준 VOB → 생성 VOB** 관계를 추출하여 406개 VOB 전체를 **Base → Derived 계층 트리**로 시각화합니다. 상단 검색창으로 VOB 이름·베이스 VOB·고객사명을 실시간 검색하고, 인프라/LGU+/SKB/KT/KCT 등 계열별 탭으로 좁혀볼 수 있습니다. 각 노드에는 생성일, 생성 레코드 번호, 해당 VOB에 체크인된 CR 수와 파일 수가 표시되며 `[변경 이력]` 버튼으로 VOB 변경 이력 화면으로 바로 이동합니다. 레코드 상세 뷰의 `[계보 트리에서 보기]`를 누르면 해당 VOB에 포커스된 상태로 열립니다.
+
+![VOB 계보도 트리](docs/images/15_vob_lineage_tree_focus.png)
+
+---
+
+### 12. 🏷️ 원본 DB 태그 ID 접두어 & 비-CR 레코드 구분 (Record ID Prefix)
+> Mantis 번호 공간을 공유하지만 CR이 아닌 항목(`VOB 생성` / `Package 제작` / `장애내역`)을 카드·테이블·유사 CR·교차 비교·AI 에이전트 전반에서 구분합니다. 실제 CR은 ClearCase 체크인 로그의 태그를 그대로 따라 **`crdb #0016126`** 또는 **`nqadb #0012345`** 로, 그 외 레코드는 **`vob #0016096`**, **`Package 제작 #0013713`**, **`장애내역 #0012240`** 처럼 원래 이름으로 표시됩니다. 체크인 로그가 없는 CR은 프로젝트별 기본 태그(XIP G3·X-XIC → `nqadb`, 그 외 `crdb`)를 사용합니다.
+
+![원본 DB 태그 ID 접두어](docs/images/12_record_id_prefix_cards.png)
+
+---
+
+### 13. 📦 VOB 생성 / Package 제작 전용 레코드 뷰 (Non-CR Record View)
+> 체크인 로그와 소스 Diff가 존재하지 않는 비-CR 레코드는 기존 CR 상세 창 대신 **전용 레코드 뷰**로 열립니다. `VOB 생성` 레코드는 Mantis `[VOB]` 사용자 정의 필드(기준 VOB, 생성 위치, Trigger 설정 유무, History)를 파싱하여 **기준 VOB → 생성 VOB** 카드와 17단계 **VOB 계보 History 타임라인**을 보여주고, `Package 제작` 레코드는 `[PKG]` 필드(용도/제품/Type/대상 VOB/적용예정 SITE/제작기한/OS Type/변경 lib·blk/시험의뢰·완료번호/관련 CR번호/제작요청사항/제작내역/File)를 메타 그리드와 텍스트 블록으로 정리합니다. 상세 창을 열 때 Mantis 조회는 레코드당 1회만 수행되어 `Mantis 갱신`이 무한 반복되던 문제도 함께 해결되었습니다.
+
+| VOB 생성 레코드 | Package 제작 레코드 |
+| :---: | :---: |
+| ![VOB 생성 레코드 뷰](docs/images/13_vob_creation_record_view.png) | ![Package 제작 레코드 뷰](docs/images/14_package_record_view.png) |
+
+---
+
 ## ✨ 핵심 기능 요약 (Key Features)
 
 | 기능 | 설명 |
@@ -100,6 +123,10 @@
 | **📊 데이터셋 실시간 완성률(%) 모니터링** | 환경설정 창에서 실시간 프로그레스 바(0~100%), 인덱싱된 CR/파일 수/디스크 용량(MB) 실시간 집계 및 원클릭 일시정지/재개 토글 제공 |
 | **🔀 복수 CR 코드 변경점 교차 비교** | 검색 테이블에서 2~3개 CR 선택 후 `[⚡ 코드 변경점 교차 비교 분석]` 원클릭 실행. 공통 수정 파일 및 변경 흐름 AI 종합 비교 보고서 제공 |
 | **🕒 VOB 변경 이력 & 버전 좌우 비교** | CR 번호와 무관하게 VOB 단위로 변경 흐름을 시간순 탐색. 파일을 펼치면 버튼 없이 바로 전체 버전(0~최신)이 좌우 스크롤 비교 화면으로 표시되고, 컬럼마다 해당 버전을 만든 CR 번호가 함께 보임 |
+| **🌳 VOB 계보도 트리** | `VOB 생성` 레코드의 기준 VOB → 생성 VOB 관계로 406개 VOB를 Base → Derived 계층 트리로 시각화. 계열별 탭, 실시간 검색, 노드별 생성일·CR 수·파일 수 표시, 레코드 상세 뷰에서 해당 VOB 포커스 이동 |
+| **🏷️ 원본 DB 태그 ID 접두어** | CR은 체크인 로그 태그 그대로 `crdb #…` / `nqadb #…`, 비-CR 레코드는 `vob #…` / `Package 제작 #…` / `장애내역 #…` 로 카드·테이블·비교·AI 전반에 표시 |
+| **📦 비-CR 레코드 전용 뷰** | `VOB 생성`·`Package 제작`·`장애내역` 항목은 CR 창 대신 전용 뷰로 열림. Mantis `[VOB]`/`[PKG]` 사용자 정의 필드를 파싱해 기준 VOB → 생성 VOB, 계보 History 타임라인, 패키지 용도/대상 VOB/제작요청사항/File 등을 정리. 서버 기동 시 기존 DB의 레코드 제목(`[완료][고객사] VOB명 …`)을 1회 재파싱 |
+| **🔄 Mantis 갱신 시 작성 내용 재수집** | 동기화에서 변경이 감지된 CR은 첨부파일·원인분석·보완내역 등 작성 내용을 다시 스크랩하고, `Mantis 갱신` 시 제목/상태/담당자/보고자/최종 갱신일도 함께 반영 |
 | **🏢 고객사/사이트(625개) 스마트 필터** | 전용 실시간 검색창, 알파벳(A~Z) & 한글 초성(ㄱ~ㅎ)별 접기/펼치기 아코디언 그룹, 퀵 점프 칩 바, 상위 20대 `인기순 Top` 탭 및 선택 뱃지 모아보기 지원 |
 | **🚀 ClearCase 실시간 Web vimdiff** | 터미널 SSH에 접속하여 일일이 `vimdiff` 명령을 입력할 필요 없이, 브라우저에서 **`[⚡ Diff]`** 버튼 하나로 이전 버전과 현재 버전의 소스 코드 변경점을 직관적인 Side-by-Side 테이블로 즉시 비교 |
 | **🔤 무손실 한글 인코딩 실시간 스위처** | 레거시 교환기/통신 C/C++ 소스 및 스크립트의 **EUC-KR (한국어 기본)**, **CP949**, **UTF-8**, **ISO-8859-1** 인코딩을 좌/우 독립 드롭다운으로 0ms 즉각 전환 |
@@ -117,7 +144,7 @@
 
 ## 💻 설치 및 실행 방법 (Quick Start Guide)
 
-> **[GitHub Releases v1.0.2 바로가기](https://github.com/HyungdukSeo/E-sim/releases/tag/v1.0.2)** 에서 운영체제에 맞는 최신 설치 파일과 데이터 번들을 다운로드할 수 있습니다.
+> **[GitHub Releases 최신 버전 바로가기](https://github.com/HyungdukSeo/E-sim/releases/latest)** 에서 운영체제에 맞는 최신 설치 파일을, **[v1.0.2 Releases](https://github.com/HyungdukSeo/E-sim/releases/tag/v1.0.2)** 에서 초기 데이터 번들을 다운로드할 수 있습니다.
 
 ---
 
@@ -129,7 +156,7 @@
 3. **실행**: 생성된 **`Mantis CR Ultra Hub`** 아이콘을 클릭하여 실행합니다.
 
 #### 🍎 macOS 환경 (Apple Silicon M1/M2/M3/M4 전용)
-1. **설치 파일 다운로드**: [GitHub Releases v1.0.2](https://github.com/HyungdukSeo/E-sim/releases/tag/v1.0.2)에서 **`Mantis.CR.Ultra.Hub-1.0.2-arm64.dmg`** (147MB)를 다운로드합니다.
+1. **설치 파일 다운로드**: [GitHub Releases v1.0.8](https://github.com/HyungdukSeo/E-sim/releases/tag/v1.0.8)에서 **`Mantis.CR.Ultra.Hub-1.0.8-arm64.dmg`** (146MB)를 다운로드합니다.
 2. **설치 실행**: 다운로드한 `.dmg` 파일을 더블 클릭하여 연 후, **`Mantis CR Ultra Hub`** 아이콘을 **`Applications`** 폴더로 드래그 앤 드롭합니다.
 3. **실행**: Launchpad 또는 응용 프로그램 폴더에서 앱을 실행합니다.
    * 앱은 Apple 공증(notarization) 없이 ad-hoc 서명으로 배포됩니다. 첫 실행 시 "확인되지 않은 개발자" 경고가 뜨면 **앱 아이콘 우클릭 → 열기** 또는 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**로 한 번만 허용하면 됩니다 (`xattr` 명령 불필요).
@@ -231,6 +258,20 @@ start.bat
 ---
 
 ## 📝 변경 이력 (Changelog)
+
+### v1.0.8
+* 📦 **비-CR 레코드 전용 상세 뷰**: `VOB 생성` / `Package 제작` / `장애내역` 프로젝트 항목은 CR 뷰 대신 전용 RecordDetailView로 표시 (기준 VOB → 생성 VOB, 생성 위치, Trigger, VOB 계보 History 타임라인, 패키지 용도/제품/대상 VOB/관련 CR/제작요청사항/File 등)
+* 🔁 **Mantis 갱신 무한 반복 수정**: administrator 작성 항목(예: 16096) 상세 뷰에서 `Mantis 갱신`이 계속 돌고 X로 닫아도 다시 열리던 문제 수정 (레코드당 1회 자동 조회, Check-in Log 없는 프로젝트는 파일 수집 면제)
+* 🏷️ **ID 접두어 원래 이름 표기**: 카드/목록/유사 CR/비교/AI Agent/상세 헤더에서 `crdb #0016126`, `nqadb #…`(체크인 로그 태그 기준, 없으면 XIP G3·X-XIC → nqadb), `vob #0016096`, `Package 제작 #…`, `장애내역 #…` 로 표시
+* 🧹 **기존 DB 제목 마이그레이션**: 서버 기동 및 DB import 시 VOB 생성/Package 제작 레코드 제목 재파싱 (`[완료]` 단계 표기가 고객사로 잡히던 문제, `[완료]LGU+시내]` 식 괄호 누락 복구, 점 포함 VOB 이름 인식)
+* 🌳 **VOB 계보 연동**: 레코드 상세 뷰의 `VOB 변경 이력` / `계보 트리에서 보기` 버튼으로 해당 VOB에 포커스된 화면으로 이동
+
+### v1.0.7
+* 🔄 **Mantis 갱신 시 작성 내용·첨부파일 재수집**: 동기화에서 CR 변경이 감지되면 상세 정보를 다시 스크랩하도록 표시하여, 수집 이후 추가된 첨부파일과 원인분석/보완내역/소스변경사항 등 작성 내용이 File View에 반영
+* 🧾 **실시간 조회 시 CR 기본 필드 동기화**: `Mantis 갱신` 시 제목/상태/담당자/보고자/최종 갱신일도 함께 반영 (제목 변경 시 고객사·VOB·모듈 태그 재파싱)
+* 🌳 **VOB 계보 트리 뷰**: Base → Derived VOB 계층 트리, 검색 드롭다운 및 라이트/다크 테마 지원
+* 🍎 **macOS ad-hoc 서명**: electron-builder afterPack 단계에서 번들 전체를 ad-hoc 서명하여 `xattr` 없이 우클릭 → 열기만으로 실행 가능
+* 🧱 **CR 파일 트리 계층화 및 강제 텍스트 수집 허용목록**, **Diff 캐시 중복 실행 방지**
 
 ### v1.0.6
 * 🧠 **고차원 AI 지식 파이프라인 및 소스코드 AST 함수 심볼 추출 구축**:
