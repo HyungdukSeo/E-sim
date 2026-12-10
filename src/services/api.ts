@@ -380,7 +380,7 @@ export interface VobRelatedCR {
   isPartial: boolean;
 }
 
-export async function fetchVobHistory(vob: string): Promise<{
+export async function fetchVobHistory(vob: string, viewTag?: string | null): Promise<{
   ok: boolean;
   vob: string;
   totalCrs: number;
@@ -390,7 +390,28 @@ export async function fetchVobHistory(vob: string): Promise<{
   relatedCrs?: VobRelatedCR[];
   entries: VobHistoryEntry[];
 }> {
-  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/history`);
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/history`, {
+    params: viewTag ? { viewTag } : undefined
+  });
+  return resp.data;
+}
+
+// ClearCase-view-centric browsing: list every distinct view tag (e.g.
+// "hyungduk_view") seen across all CRs' checkinLogs, and drill into which
+// VOBs one view touched — the entry points for the "View 변경이력" tab.
+export interface ViewListItem {
+  view: string;
+  crCount: number;
+  vobCount: number;
+}
+
+export async function fetchViewList(): Promise<{ ok: boolean; views: ViewListItem[] }> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/views`);
+  return resp.data;
+}
+
+export async function fetchViewVobList(view: string): Promise<{ ok: boolean; view: string; vobs: VobListItem[] }> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/views/${encodeURIComponent(view)}/vobs`);
   return resp.data;
 }
 
@@ -419,6 +440,9 @@ export async function collectVobUncachedCRs(vob: string, crids: string[], target
 export interface FileVersionChainItem {
   version: number;
   crid: string | null;
+  reporter?: string | null;
+  dateSubmitted?: string | null;
+  lastUpdated?: string | null;
   cached: { unifiedDiff: string; oldVersion: string; newVersion: string } | null;
 }
 

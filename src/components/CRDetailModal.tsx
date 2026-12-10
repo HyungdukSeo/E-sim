@@ -84,19 +84,29 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
   const [diffCacheStatus, setDiffCacheStatus] = useState<{ cached: boolean; fileCount?: number } | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     setCurrentCR(cr);
     if (cr && (!cr.detailsFetched || !Array.isArray(cr.details?.attachments) || !cr.filePaths?.length)) {
       setLoadingDetails(true);
       fetchCRDetail(cr.crid, mantisUrl)
         .then(res => {
+          // The modal can be closed (onClose -> parent sets selectedCR to
+          // null -> this unmounts) while this request is still in flight.
+          // onUpdateCR reaches back into the PARENT's setSelectedCR, which
+          // React's unmount protection doesn't cover (that only guards this
+          // component's own setState) — without this guard, a request that
+          // resolves after close reopens the very modal the user just
+          // dismissed.
+          if (cancelled) return;
           if (res && res.cr) {
             setCurrentCR(res.cr);
             onUpdateCR?.(res.cr);
           }
         })
-        .catch(err => console.warn('Failed to fetch full CR details:', err))
-        .finally(() => setLoadingDetails(false));
+        .catch(err => { if (!cancelled) console.warn('Failed to fetch full CR details:', err); })
+        .finally(() => { if (!cancelled) setLoadingDetails(false); });
     }
+    return () => { cancelled = true; };
   }, [cr, mantisUrl]);
 
   const handleRefreshFromMantis = async () => {
@@ -627,6 +637,8 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
         onClose={() => setDiffTargetFile(null)}
         filePath={diffTargetFile || ''}
         checkinLog={crItem.checkinLog}
+        reporter={crItem.reporter}
+        dateSubmitted={crItem.dateSubmitted}
         sshConfig={sshConfig}
         sshServers={sshServers}
         onOpenSettings={onOpenSettings}

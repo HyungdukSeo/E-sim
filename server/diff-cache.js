@@ -1223,6 +1223,125 @@ export function extractFileCheckinLog(fullLog, filePath) {
   return matched.length > 0 ? matched.join('\n') : '';
 }
 
+// Same two patterns server/ssh.js uses to recover the ClearCase view tag
+// (the name an engineer gave their own `cleartool setview`'d workspace, e.g.
+// "hyungduk_view") from a checkinLog line: either the file path is fully
+// qualified as /view/<tag>/vobs/..., or the CSV-style checkin line carries a
+// field ending in "_view" as its own column.
+const VIEW_IN_PATH_RE = /\/view\/([a-zA-Z0-9_\-\.]+)\/vobs/;
+const VIEW_FIELD_RE = /,([a-zA-Z0-9_\-\.]+_view),/i;
+
+function extractViewTagFromLine(line) {
+  if (!line) return null;
+  const pathMatch = VIEW_IN_PATH_RE.exec(line);
+  if (pathMatch) return pathMatch[1];
+  const fieldMatch = VIEW_FIELD_RE.exec(line);
+  if (fieldMatch) return fieldMatch[1];
+  return null;
+}
+
+/**
+ * Per-file view attribution for one CR: scans every checkinLog line and, for
+ * each one that mentions filePath, records the view tag that line carries (if
+ * any). A single CR's checkinLog can legitimately mix lines from different
+ * views — e.g. one engineer's fix pass through their own named view followed
+ * by another's through theirs — so this is resolved per checkin LINE, not
+ * once per CR, and the file is treated as touched by the view if ANY of its
+ * lines mention that view's tag.
+ *
+ * Returns a Map<filePath, Set<viewTag>>; filePaths with no view-bearing line
+ * at all (older checkinLog formats, or lines that never carried a view field)
+ * are simply absent from the map, and getViewList/getViewVobList treat them
+ * as not attributable to any view rather than guessing.
+ */
+export function mapFileViewTags(checkinLog) {
+  const fileToViews = new Map();
+  if (!checkinLog) return fileToViews;
+  const lines = checkinLog.split(/\r?\n/);
+  for (const l of lines) {
+    if (!l.trim()) continue;
+    const viewTag = extractViewTagFromLine(l);
+    if (!viewTag) continue;
+    const pathMatch = l.match(/(\/vobs\/[a-zA-Z0-9_\-\.\/]+)/);
+    if (!pathMatch) continue;
+    const filePath = pathMatch[1].replace(/(_|@@)\/.*$/, '');
+    if (!fileToViews.has(filePath)) fileToViews.set(filePath, new Set());
+    fileToViews.get(filePath).add(viewTag);
+  }
+  return fileToViews;
+}
+
+/**
+ * List every distinct ClearCase view tag seen across all CRs' checkinLogs,
+ * with how many CRs and VOBs each view touched — the entry screen for the
+ * "View 변경이력" tab, sorted alphabetically (locale-aware so Korean/Latin/
+ * digits sort the way a person expects) rather than by count, since this is
+ * a lookup list the user searches by name, not a leaderboard.
+ */
+export function getViewList(allCrs) {
+  const viewMap = new Map(); // viewTag -> { crids: Set, vobs: Set }
+
+  for (const cr of allCrs || []) {
+    if (!cr.checkinLog) continue;
+    const fileToViews = mapFileViewTags(cr.checkinLog);
+    if (fileToViews.size === 0) continue;
+
+    for (const [filePath, views] of fileToViews) {
+      if (isDirectoryElement(filePath)) continue;
+      const vob = extractVobFromPath(filePath);
+      for (const viewTag of views) {
+        if (!viewMap.has(viewTag)) viewMap.set(viewTag, { crids: new Set(), vobs: new Set() });
+        viewMap.get(viewTag).crids.add(cr.crid);
+        if (vob) viewMap.get(viewTag).vobs.add(vob);
+      }
+    }
+  }
+
+  const list = Array.from(viewMap.entries()).map(([view, data]) => ({
+    view,
+    crCount: data.crids.size,
+    vobCount: data.vobs.size
+  }));
+  list.sort((a, b) => a.view.localeCompare(b.view, undefined, { numeric: true, sensitivity: 'base' }));
+  return list;
+}
+
+/**
+ * VOBs touched by one ClearCase view, with per-vob CR/file counts scoped to
+ * that view — same shape as getVobList so the "View 변경이력" tab's VOB panel
+ * can reuse VobHistoryView's existing VOB-list UI verbatim. Only files whose
+ * checkin line actually carried this view's tag count toward these totals;
+ * a CR that touched the VOB through some OTHER view is excluded even if it
+ * also happens to be in allCrs.
+ */
+export function getViewVobList(viewTag, allCrs) {
+  const vobMap = new Map(); // vobName -> { crids: Set, files: Set }
+
+  for (const cr of allCrs || []) {
+    if (!cr.checkinLog) continue;
+    const fileToViews = mapFileViewTags(cr.checkinLog);
+    let touchedThisCr = false;
+    for (const [filePath, views] of fileToViews) {
+      if (!views.has(viewTag)) continue;
+      if (isDirectoryElement(filePath)) continue;
+      const vob = extractVobFromPath(filePath);
+      if (!vob) continue;
+      if (!vobMap.has(vob)) vobMap.set(vob, { crids: new Set(), files: new Set() });
+      vobMap.get(vob).files.add(filePath);
+      vobMap.get(vob).crids.add(cr.crid);
+      touchedThisCr = true;
+    }
+  }
+
+  const list = Array.from(vobMap.entries()).map(([vob, data]) => ({
+    vob,
+    crCount: data.crids.size,
+    fileCount: data.files.size
+  }));
+  list.sort((a, b) => b.crCount - a.crCount);
+  return list;
+}
+
 /**
  * For one file path, scan every CR's checkinLog to find which CR produced which
  * ClearCase version number. Unlike server/ssh.js's single-diff version parser
@@ -1232,14 +1351,29 @@ export function extractFileCheckinLog(fullLog, filePath) {
  * crdb00016126,..." then later "...main/7,...crdb00016126,..." after a second
  * fix pass on the same ticket) — all of those version bumps belong to that CR.
  *
- * Returns a Map<versionNumber, { crid, checkinLine }> for quick lookup when
- * rendering a version-history timeline.
+ * ClearCase also reuses version numbers across generations of the same VOB
+ * path: if the element is rmelem'd and later recreated at that path, the new
+ * element's versioning restarts at /main/0, colliding with the old element's
+ * /main/0..N. When a version number is claimed by more than one CR, the one
+ * with the LATEST submission date wins — the newest claim is the one that
+ * actually describes the element as it exists today, which is what every
+ * caller of this map (the version-chain diff view) needs. A CR with no
+ * parseable dateSubmitted never displaces an already-dated claim, since there
+ * is nothing reliable to compare it against.
+ *
+ * Returns a Map<versionNumber, { crid, checkinLine, reporter, dateSubmitted,
+ * lastUpdated, submittedAt }> for quick lookup when rendering a version-history
+ * timeline. submittedAt is the parsed epoch-ms of dateSubmitted (or null if it
+ * couldn't be parsed) — kept alongside the raw string so callers that need a
+ * sortable value don't have to re-parse it.
  */
 export function mapFileVersionsToCRs(filePath, allCrs) {
   const versionToCr = new Map();
 
   for (const cr of allCrs || []) {
     if (!cr.checkinLog) continue;
+    const submittedAt = cr.dateSubmitted ? Date.parse(cr.dateSubmitted) : NaN;
+    const parsedSubmittedAt = isNaN(submittedAt) ? null : submittedAt;
     const lines = cr.checkinLog.split(/\r?\n/);
     for (const l of lines) {
       // Require the full VOB-qualified path, not just the bare filename — many
@@ -1249,16 +1383,72 @@ export function mapFileVersionsToCRs(filePath, allCrs) {
       const vMatch = l.match(/(_|@@)(\/[a-zA-Z0-9_\-\.\/]+)\/(\d+)/);
       if (!vMatch) continue;
       const verNum = parseInt(vMatch[3], 10);
-      // If multiple CRs somehow claim the same version number (shouldn't happen
-      // in practice — ClearCase versions are immutable/unique), keep the first
-      // one found rather than silently overwriting with a later, likely-wrong match.
-      if (!versionToCr.has(verNum)) {
-        versionToCr.set(verNum, { crid: cr.crid, checkinLine: l.trim() });
+      const existing = versionToCr.get(verNum);
+      const isNewerClaim = !existing || (parsedSubmittedAt !== null && (existing.submittedAt === null || parsedSubmittedAt > existing.submittedAt));
+      if (isNewerClaim) {
+        versionToCr.set(verNum, {
+          crid: cr.crid,
+          checkinLine: l.trim(),
+          reporter: cr.reporter || '',
+          dateSubmitted: cr.dateSubmitted || '',
+          lastUpdated: cr.lastUpdated || '',
+          submittedAt: parsedSubmittedAt
+        });
       }
     }
   }
 
   return versionToCr;
+}
+
+/**
+ * Even after mapFileVersionsToCRs resolves same-number collisions to the
+ * newest claim, a prior generation's HIGH version numbers (e.g. old gen's
+ * /main/6../main/12) have no counterpart in the new generation to collide
+ * with and compete against — so they survive untouched, and the version
+ * chain still splices "today's /main/0../main/5" together with "a deleted
+ * element's /main/6../main/12" as if it were one continuous history. Since
+ * that deleted element's versions never produced any content that exists at
+ * this path today, that chain renders as blank/wrong diffs for 6..12.
+ *
+ * Detects the boundary heuristically: CRs are the only source of "when did
+ * this version get recorded" available without an extra SSH round-trip per
+ * request, so this sorts the map's entries by each CR's submission time and
+ * looks for the point where version numbers stop increasing — i.e. a later
+ * CR (by date) records a lower version number than an earlier one, which can
+ * only happen if the element was recreated in between. Only the most recent
+ * contiguous run (the current generation) is kept; every dated entry before
+ * the last such drop is assumed to belong to a prior, since-deleted
+ * generation and is dropped from the map entirely so it never reaches the
+ * diff-chain UI.
+ *
+ * Entries with no parseable submission date are left in place and never used
+ * as a split point (there's nothing reliable to compare them against); if
+ * fewer than two entries have a date, the map is returned unchanged.
+ */
+export function pruneToCurrentGeneration(versionToCr) {
+  const dated = Array.from(versionToCr.entries()).filter(([, info]) => info.submittedAt !== null);
+  if (dated.length < 2) return versionToCr;
+
+  dated.sort((a, b) => a[1].submittedAt - b[1].submittedAt);
+
+  let splitAt = -1; // index into `dated` of the first entry of the current generation
+  for (let i = 1; i < dated.length; i++) {
+    if (dated[i][0] < dated[i - 1][0]) {
+      splitAt = i;
+    }
+  }
+  if (splitAt === -1) return versionToCr;
+
+  const datedVersions = new Set(dated.map(([v]) => v));
+  const keepVersions = new Set(dated.slice(splitAt).map(([v]) => v));
+  const pruned = new Map();
+  for (const [v, info] of versionToCr) {
+    if (!datedVersions.has(v) || keepVersions.has(v)) {
+      pruned.set(v, info);
+    }
+  }
+  return pruned;
 }
 
 /**
@@ -1304,13 +1494,29 @@ export function getVobList(allCrs) {
  * no cached diff yet are reported separately (uncachedCrids) so the caller can
  * show "N건 아직 수집되지 않음" and optionally queue them via
  * backgroundDiffIndexer.queuePriority() rather than block the response on them.
+ *
+ * `viewTag`, when given, scopes every file (not just every CR) to the ones
+ * whose own checkin line carries that ClearCase view's tag — powering the
+ * "View 변경이력" tab's CR/file panel, which must show only the subset of a
+ * CR's files actually touched through that view, not every file the CR
+ * happens to also carry in some other view.
  */
-export async function getVobHistory(vobName, allCrs) {
+export async function getVobHistory(vobName, allCrs, viewTag = null) {
   if (!isIndexInitialized) initCacheIndex();
 
-  const matchingCrs = (allCrs || []).filter(cr =>
-    (cr.filePaths || []).some(fp => extractVobFromPath(fp) === vobName)
-  );
+  const viewFilesByCr = viewTag ? new Map() : null; // crid -> Set<filePath> touched via viewTag
+  const matchingCrs = (allCrs || []).filter(cr => {
+    if (!(cr.filePaths || []).some(fp => extractVobFromPath(fp) === vobName)) return false;
+    if (!viewTag) return true;
+    const fileToViews = mapFileViewTags(cr.checkinLog);
+    const matched = new Set();
+    for (const [filePath, views] of fileToViews) {
+      if (views.has(viewTag) && extractVobFromPath(filePath) === vobName) matched.add(filePath);
+    }
+    if (matched.size === 0) return false;
+    viewFilesByCr.set(cr.crid, matched);
+    return true;
+  });
 
   const entries = [];
   const uncachedCrids = [];
@@ -1364,8 +1570,10 @@ export async function getVobHistory(vobName, allCrs) {
       }
     }
 
+    const viewFiles = viewTag ? viewFilesByCr.get(cr.crid) : null;
     for (const f of cached.files) {
       if (extractVobFromPath(f.filePath) !== vobName) continue; // this CR's other files may be in a different VOB
+      if (viewFiles && !viewFiles.has(f.filePath)) continue; // file wasn't touched through viewTag
       // Skip directory elements and branch pseudo-elements completely
       if (f.isDirectory || isDirectoryElement(f.fileName, f.filePath, f.unifiedDiff)) continue;
       if (cachedDirPaths.has(f.filePath)) continue;
@@ -1411,6 +1619,7 @@ export async function getVobHistory(vobName, allCrs) {
     for (let j = 0; j < filePaths.length; j++) {
       const fp = filePaths[j];
       if (extractVobFromPath(fp) !== vobName) continue;
+      if (viewFiles && !viewFiles.has(fp)) continue; // file wasn't touched through viewTag
       if (cachedByPath.has(fp)) continue; // already has a success/error entry above
       const fn = fp.split('/').pop() || (cr.files && cr.files[j]) || '';
       if (isDirectoryElement(fn, fp) || dirPaths.has(fp)) continue; // directory element
@@ -1457,7 +1666,10 @@ export async function getVobHistory(vobName, allCrs) {
   const partialSet = new Set(partiallyCachedCrids);
 
   const relatedCrs = matchingCrs.map(cr => {
-    const vobFiles = (cr.filePaths || []).filter(fp => extractVobFromPath(fp) === vobName && !isDirectoryElement(fp));
+    const viewFiles = viewTag ? viewFilesByCr.get(cr.crid) : null;
+    const vobFiles = (cr.filePaths || []).filter(fp =>
+      extractVobFromPath(fp) === vobName && !isDirectoryElement(fp) && (!viewFiles || viewFiles.has(fp))
+    );
     return {
       crid: cr.crid,
       id: cr.id,

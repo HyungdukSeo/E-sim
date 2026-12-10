@@ -370,6 +370,8 @@ export const CRComparisonModal: React.FC<CRComparisonModalProps> = ({
           }}
           filePath={diffTargetFile}
           checkinLog={activeDiffCR.checkinLog}
+          reporter={activeDiffCR.reporter}
+          dateSubmitted={activeDiffCR.dateSubmitted}
           sshConfig={sshConfig || { host: '', port: 22, username: '', password: '', enabled: false }}
           sshServers={sshServers}
         />

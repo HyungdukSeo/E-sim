@@ -11,7 +11,7 @@ import { syncMantisData, getLocalDatabase, reloadDatabase, importDatabase, fetch
 import { processAiQuery, analyzeSingleCRDiff, compareMultipleCRDiffs, generateCRKnowledge, saveCRKnowledge, batchGenerateKnowledge } from './ai.js';
 import { testSSHConnection, fetchFileDiffSSH, fetchFileVersionHistorySSH, fetchFileVersionsSSH } from './ssh.js';
 import { getClaudeModels, getAntigravityModels, getCodexModels, getOmniRouteModels, getAIProvidersStatus, checkOmniRouteStatus, findCommandPath } from './cli-models.js';
-import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, mapFileVersionsToCRs, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
+import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
 import { sshPool } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
@@ -954,10 +954,35 @@ app.get('/api/diff-cache/vobs', (req, res) => {
 app.get('/api/diff-cache/vobs/:vob/history', async (req, res) => {
   try {
     const { crs } = getLocalDatabase();
-    const history = await getVobHistory(req.params.vob, crs);
+    const viewTag = req.query.viewTag || null;
+    const history = await getVobHistory(req.params.vob, crs, viewTag);
     res.json({ ok: true, ...history });
   } catch (err) {
     console.error(`[VobHistory Error: ${req.params.vob}]`, err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ClearCase-view-centric change history: list every distinct view tag seen in
+// checkinLogs (e.g. "hyungduk_view"), then drill into which VOBs one view has
+// touched. Registered before the /:crid catch-all for the same reason as the
+// /vobs routes above.
+app.get('/api/diff-cache/views', (req, res) => {
+  try {
+    const { crs } = getLocalDatabase();
+    const views = getViewList(crs);
+    res.json({ ok: true, views });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/diff-cache/views/:view/vobs', (req, res) => {
+  try {
+    const { crs } = getLocalDatabase();
+    const vobs = getViewVobList(req.params.view, crs);
+    res.json({ ok: true, view: req.params.view, vobs });
+  } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -977,16 +1002,23 @@ app.get('/api/diff-cache/file-version-chain', async (req, res) => {
       return res.json({ ok: true, isBinary: true, chain: [] });
     }
     const { crs } = getLocalDatabase();
-    const versionToCr = mapFileVersionsToCRs(filePath, crs);
+    const rawVersionToCr = mapFileVersionsToCRs(filePath, crs);
+    // Drop versions belonging to a prior, since-rmelem'd generation of this
+    // element — ClearCase restarts version numbering at /main/0 after a
+    // delete+recreate, so without this the chain below would otherwise splice
+    // two unrelated histories together and render blank/wrong diffs for the
+    // stale generation's version numbers.
+    const versionToCr = pruneToCurrentGeneration(rawVersionToCr);
     const versionNumbers = Array.from(versionToCr.keys()).sort((a, b) => a - b);
     const latestVersion = versionNumbers.length ? versionNumbers[versionNumbers.length - 1] : null;
+    const oldestVersion = versionNumbers.length ? versionNumbers[0] : 0;
 
     // Cache reads are async (getCRDiffCacheAsync) since a version chain can
     // easily touch a large release-style CR whose cache file reaches
     // hundreds of MB — a sync read here would stall the whole server for
     // every other request while this single chain request is served.
     const chain = [];
-    for (let v = 0; v <= (latestVersion ?? -1); v++) {
+    for (let v = oldestVersion; v <= (latestVersion ?? -1); v++) {
       const match = versionToCr.get(v);
       let cached = null;
       if (match) {
@@ -1003,6 +1035,9 @@ app.get('/api/diff-cache/file-version-chain', async (req, res) => {
       chain.push({
         version: v,
         crid: match?.crid || null,
+        reporter: match?.reporter || null,
+        dateSubmitted: match?.dateSubmitted || null,
+        lastUpdated: match?.lastUpdated || null,
         cached
       });
     }

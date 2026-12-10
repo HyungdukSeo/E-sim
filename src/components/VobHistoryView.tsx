@@ -155,7 +155,7 @@ async function downloadAllVersionsZip(fileName: string, chain: FileVersionChainI
 
 
 // Shows the FULL version chain (0..latest) for one file
-const FileVersionChainPanel: React.FC<{
+export const FileVersionChainPanel: React.FC<{
   filePath: string;
   checkinLog?: string;
   sshConfig?: SSHConfig;
@@ -194,6 +194,13 @@ const FileVersionChainPanel: React.FC<{
   };
 
   const fileName = filePath.split('/').pop() || filePath;
+
+  const formatVersionSubtitle = (item: FileVersionChainItem | undefined) => {
+    if (!item) return undefined;
+    const date = item.dateSubmitted || item.lastUpdated;
+    const parts = [item.reporter, date].filter(Boolean);
+    return parts.length ? parts.join(' · ') : undefined;
+  };
 
   const handleDownloadZip = async () => {
     if (!chain || chain.length === 0 || isZipping) return;
@@ -374,7 +381,7 @@ const FileVersionChainPanel: React.FC<{
         <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300 px-3 pt-2.5 pb-1">
           <div className="flex items-center gap-2 truncate min-w-0">
             <History className="w-3.5 h-3.5 text-mantis-400 shrink-0" />
-            <span className="truncate">전체 버전 이력 (0 ~ {chain.length - 1})</span>
+            <span className="truncate">전체 버전 이력 ({chain[0].version} ~ {chain[chain.length - 1].version})</span>
 
             {/* View Mode Switcher */}
             <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] ml-2 shrink-0">
@@ -504,6 +511,8 @@ const FileVersionChainPanel: React.FC<{
               rightContent={rightDecoded}
               leftTitle={`@@/main/${currentLeft}`}
               rightTitle={`@@/main/${currentRight}`}
+              leftSubtitle={formatVersionSubtitle(leftItem)}
+              rightSubtitle={formatVersionSubtitle(rightItem)}
               leftCrid={leftItem?.crid}
               rightCrid={rightItem?.crid}
               wrapLines={wrapLines}
@@ -547,7 +556,7 @@ const FileVersionChainPanel: React.FC<{
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-bold font-mono text-slate-100 truncate">{fileName}</span>
                       <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-mono">
-                        전체 버전 0 ~ {chain.length - 1} ({chain.length}개)
+                        전체 버전 {chain[0].version} ~ {chain[chain.length - 1].version} ({chain.length}개)
                       </span>
 
                       {/* Modal Mode Switcher */}
@@ -724,6 +733,7 @@ const VobListPanel: React.FC<{
   loading: boolean;
   onSelect: (vob: string) => void;
 }> = ({ vobs, loading, onSelect }) => {
+  const title = 'VOB 목록';
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -737,7 +747,7 @@ const VobListPanel: React.FC<{
       <div className="p-4 border-b border-slate-800 space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
           <GitBranch className="w-4 h-4 text-mantis-400" />
-          <span>VOB 목록</span>
+          <span>{title}</span>
           <span className="text-[11px] font-mono text-slate-500">({vobs.length.toLocaleString()}개)</span>
         </div>
         <div className="relative">
@@ -860,6 +870,7 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
       setSelectedVob(initialVob);
       loadHistory(initialVob);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialVob]);
 
   useEffect(() => {

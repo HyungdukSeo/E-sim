@@ -32,6 +32,7 @@ import { CRComparisonModal } from './components/CRComparisonModal';
 import { Dashboard } from './components/Dashboard';
 import { VobHistoryView } from './components/VobHistoryView';
 import { VobLineageTreeView } from './components/VobLineageTreeView';
+import { ViewHistoryView } from './components/ViewHistoryView';
 import { AIAgentModal } from './components/AIAgentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Loader2, RefreshCw, AlertCircle, Bookmark } from 'lucide-react';
@@ -427,6 +428,17 @@ export function App() {
                   setSelectedVobHistory(vob);
                   setActiveTab('vobHistory');
                 }}
+              />
+            )}
+
+            {/* VIEW HISTORY TAB: browse by ClearCase setview name (e.g. hyungduk_view) -> VOB -> CR -> file diff */}
+            {activeTab === 'viewHistory' && (
+              <ViewHistoryView
+                onSelectCR={crid => {
+                  const cr = allCrs.find(c => c.crid === crid);
+                  if (cr) setSelectedCR(cr);
+                }}
+                sshConfig={settings.ssh}
               />
             )}
           </>
