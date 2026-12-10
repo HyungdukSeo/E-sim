@@ -1831,7 +1831,21 @@ export function getVobFinalFileAttributions(vobName, allCrs) {
       const verNum = parseInt(vMatch[3], 10);
 
       const existing = attributions.get(relativePath);
-      if (existing && existing.sortKey >= sortKey) continue; // existing claim is same-or-newer
+      if (existing) {
+        // Same CR checking the same file in multiple lines (several fix
+        // passes within one ticket) all share this CR's sortKey, so the
+        // sortKey-only check below can never tell them apart — it kept
+        // whichever line this loop happened to see FIRST and silently
+        // discarded every later, higher-versioned line for the rest of
+        // this CR's pass, even when that later line was the file's actual
+        // latest content (confirmed: BASE/include/LIB/UEnc/UEnc.h under
+        // SSW_KTC4_41A has CR #0016126 checking it in up through
+        // /main/17, but this bug pinned the attribution at the first line
+        // encountered, /main/6 — stale by 11 versions). Within the same
+        // CR, prefer the higher version number; across different CRs,
+        // fall back to submission date as before.
+        if (existing.crid === cr.crid ? existing.newVersion >= verNum : existing.sortKey >= sortKey) continue;
+      }
 
       attributions.set(relativePath, {
         crid: cr.crid,
@@ -1922,7 +1936,7 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
       const res = await fetchFileVersionsSSH(sshServers, absolutePath, '', [historyRes.latestVersion], { priority: 'normal' });
       const match = res.results?.find(r => r.version === historyRes.latestVersion);
       return match
-        ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory, version: historyRes.latestVersion }
+        ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory, version: historyRes.latestVersion, absolutePath }
         : null;
     } catch (err) {
       // Most common cause: this file simply doesn't exist under thisVobName
@@ -1978,9 +1992,10 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
                 checkinLog: infoA.checkinLog,
                 hasHistory: true,
                 content: contentA,
-                base64: sideA?.base64 || ''
+                base64: sideA?.base64 || '',
+                absolutePath: infoA.filePath
               }
-            : { hasHistory: false, content: contentA, base64: sideA?.base64 || '' },
+            : { hasHistory: false, content: contentA, base64: sideA?.base64 || '', absolutePath: sideA?.absolutePath },
           b: infoB
             ? {
                 crid: infoB.crid,
@@ -1991,9 +2006,10 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
                 checkinLog: infoB.checkinLog,
                 hasHistory: true,
                 content: contentB,
-                base64: sideB?.base64 || ''
+                base64: sideB?.base64 || '',
+                absolutePath: infoB.filePath
               }
-            : { hasHistory: false, content: contentB, base64: sideB?.base64 || '' }
+            : { hasHistory: false, content: contentB, base64: sideB?.base64 || '', absolutePath: sideB?.absolutePath }
         };
       })
     );

@@ -429,6 +429,12 @@ export interface VobCompareFileSide {
   checkinLog?: string;
   content?: string;
   base64?: string;
+  // The actual absolute ClearCase path THIS side's file lives under (e.g.
+  // "/vobs/REL/SSW_KTC4_41A/..."), distinct from VobCompareFile.filePath
+  // (the VOB-relative path used to match "the same file" across the two
+  // differently-named VOBs). Needed to open this side's own version history
+  // — the relative path alone can't resolve to a real ClearCase file.
+  absolutePath?: string;
 }
 
 export interface VobCompareFile {

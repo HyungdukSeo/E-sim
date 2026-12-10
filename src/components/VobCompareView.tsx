@@ -758,17 +758,17 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                       <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
                     </select>
                   </div>
-                  {selectedFile.a.hasHistory && (
+                  {selectedFile.a.absolutePath && (
                     <button
-                      onClick={() => setHistorySide({ side: 'a', filePath: selectedFile.filePath, checkinLog: selectedFile.a.checkinLog })}
+                      onClick={() => setHistorySide({ side: 'a', filePath: selectedFile.a.absolutePath!, checkinLog: selectedFile.a.checkinLog })}
                       className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-rose-900/30 hover:bg-rose-900/50 text-rose-300 border border-rose-700/50 cursor-pointer"
                     >
                       <History className="w-3 h-3" />A 버전 이력
                     </button>
                   )}
-                  {selectedFile.b.hasHistory && (
+                  {selectedFile.b.absolutePath && (
                     <button
-                      onClick={() => setHistorySide({ side: 'b', filePath: selectedFile.filePath, checkinLog: selectedFile.b.checkinLog })}
+                      onClick={() => setHistorySide({ side: 'b', filePath: selectedFile.b.absolutePath!, checkinLog: selectedFile.b.checkinLog })}
                       className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-emerald-900/30 hover:bg-emerald-900/50 text-emerald-300 border border-emerald-700/50 cursor-pointer"
                     >
                       <History className="w-3 h-3" />B 버전 이력

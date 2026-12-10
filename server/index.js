@@ -1092,9 +1092,36 @@ app.post('/api/diff-cache/file-version-chain', async (req, res) => {
     // two unrelated histories together and render blank/wrong diffs for the
     // stale generation's version numbers.
     const versionToCr = pruneToCurrentGeneration(rawVersionToCr);
-    const versionNumbers = Array.from(versionToCr.keys()).sort((a, b) => a - b);
-    const latestVersion = versionNumbers.length ? versionNumbers[versionNumbers.length - 1] : null;
-    const oldestVersion = versionNumbers.length ? versionNumbers[0] : 0;
+    const crVersionNumbers = Array.from(versionToCr.keys()).sort((a, b) => a - b);
+    let latestVersion = crVersionNumbers.length ? crVersionNumbers[crVersionNumbers.length - 1] : null;
+    let oldestVersion = crVersionNumbers.length ? crVersionNumbers[0] : 0;
+
+    // mapFileVersionsToCRs only ever learns about a version by finding its
+    // crdb### in some CR's checkinLog — a checkin with no CR behind it at
+    // all (e.g. vobadm running an ad-hoc fix, "created by clearfsimport")
+    // is completely invisible to it. That isn't just a missing-detail gap
+    // for a version already in range — it can make the chain's own
+    // UPPER BOUND wrong: if the real latest version was checked in with no
+    // CR, the loop below never even reaches it, no matter how good the
+    // per-version detail-filling is. So the live `cleartool lshistory`
+    // lookup has to run BEFORE the chain is built (whenever SSH is
+    // available), specifically to learn the element's true latest/oldest
+    // version — not just to patch holes inside an already-fixed range.
+    let liveHistory = null;
+    if (sshConfig || sshServers) {
+      try {
+        const servers = resolveAllSSHServers(sshServers, sshConfig);
+        liveHistory = await fetchFileVersionHistorySSH(servers, filePath, checkinLog || '', { priority: 'normal' });
+      } catch (err) {
+        // SSH down, view not mounted, etc. — fall back to the CR-only range,
+        // same as before this lookup existed.
+        console.warn(`[FileVersionChain] lshistory range lookup failed for ${filePath}:`, err.message);
+      }
+    }
+    if (liveHistory?.ok && liveHistory.latestVersion !== null && liveHistory.latestVersion !== undefined) {
+      latestVersion = latestVersion === null ? liveHistory.latestVersion : Math.max(latestVersion, liveHistory.latestVersion);
+      oldestVersion = Math.min(oldestVersion, liveHistory.versions?.[0] ?? oldestVersion);
+    }
 
     // Cache reads are async (getCRDiffCacheAsync) since a version chain can
     // easily touch a large release-style CR whose cache file reaches
@@ -1115,47 +1142,22 @@ app.post('/api/diff-cache/file-version-chain', async (req, res) => {
           };
         }
       }
+      const liveDetail = liveHistory?.ok ? liveHistory.details?.[v] : null;
       chain.push({
         version: v,
         crid: match?.crid || null,
-        reporter: match?.reporter || null,
-        viewTag: match?.viewTag || null,
-        dateSubmitted: match?.dateSubmitted || null,
+        // CR-sourced attribution wins when present (it's already known-good
+        // and came from the same request that may have avoided this SSH
+        // call entirely); live lshistory detail fills in exactly the
+        // versions mapFileVersionsToCRs never saw — no-CR checkins like
+        // the vobadm ones that motivated this fix — rather than leaving
+        // them permanently blank.
+        reporter: match?.reporter || liveDetail?.user || null,
+        viewTag: match?.viewTag || liveDetail?.viewTag || null,
+        dateSubmitted: match?.dateSubmitted || liveDetail?.date || null,
         lastUpdated: match?.lastUpdated || null,
         cached
       });
-    }
-
-    // Some checkins never go through a tracked CR at all (no crdb### in
-    // their comment, e.g. an ad-hoc fix) — mapFileVersionsToCRs has no way
-    // to know those versions even exist, since it only ever scans CRs'
-    // checkinLogs. Only when at least one version in the chain is missing
-    // author/view/date this way do we pay for a live `cleartool lshistory`
-    // round-trip to fill in exactly those gaps — versions that already have
-    // a CR match are left as-is rather than overwritten, since the CR's own
-    // reporter/dateSubmitted/viewTag are already known-good and a second
-    // SSH round trip for them would be pure waste.
-    const hasGap = chain.some(c => !c.viewTag && !c.dateSubmitted);
-    if (hasGap && (sshConfig || sshServers)) {
-      try {
-        const servers = resolveAllSSHServers(sshServers, sshConfig);
-        const historyRes = await fetchFileVersionHistorySSH(servers, filePath, checkinLog || '', { priority: 'normal' });
-        if (historyRes.ok && historyRes.details) {
-          for (const item of chain) {
-            if (item.viewTag || item.dateSubmitted) continue; // already attributed via a CR
-            const detail = historyRes.details[item.version];
-            if (!detail) continue;
-            item.viewTag = detail.viewTag || null;
-            item.dateSubmitted = detail.date || null;
-            item.reporter = item.reporter || detail.user || null;
-          }
-        }
-      } catch (err) {
-        // Live lookup failing (SSH down, view not mounted, etc.) just means
-        // those gap versions stay blank, same as before this feature existed
-        // — not a reason to fail the whole chain request.
-        console.warn(`[FileVersionChain] lshistory fallback failed for ${filePath}:`, err.message);
-      }
     }
 
     res.json({ ok: true, filePath, latestVersion, chain });

@@ -575,7 +575,13 @@ export const FileVersionChainPanel: React.FC<{
       {/* Full-Screen Modal for Version Compare */}
       {isModalOpen &&
         createPortal(
-          <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-1 sm:p-2 animate-in fade-in duration-200">
+          // z-[70]: this component can be rendered from INSIDE another
+          // already-open modal (e.g. VobCompareView's "버전 이력" popup at
+          // z-[60]) — since this uses its own createPortal to document.body,
+          // it lands as a DOM sibling of that outer modal, not a child, so a
+          // lower z-index here would render BEHIND it and silently eat every
+          // click on this "크게 보기" fullscreen view.
+          <div className="fixed inset-0 z-[70] bg-black/90 backdrop-blur-md flex items-center justify-center p-1 sm:p-2 animate-in fade-in duration-200">
             <div className="w-[99.5vw] h-[98vh] max-w-none rounded-xl bg-slate-950 border border-slate-700/80 shadow-2xl flex flex-col overflow-hidden">
               {/* Modal Header */}
               <div className="p-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
