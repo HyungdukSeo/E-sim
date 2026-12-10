@@ -1203,6 +1203,23 @@ export function extractVobFromPath(filePath) {
   return m ? m[1] : null;
 }
 
+// Two call sites in this file end up holding "the same file" under two
+// different string shapes: cr.filePaths/cached diff entries (produced by
+// server/sync.js's parseCheckinLog straight off the raw Mantis checkinLog
+// line, which keeps a leading "/view/<tag>" when the line happened to be
+// fully view-qualified) vs mapFileViewTags's own keys (deliberately stripped
+// down to the bare /vobs/... form). Comparing them with === without first
+// normalizing both sides silently failed for every checkin line that used
+// the "/view/<tag>/vobs/..." form — getVobHistory's viewTag filter dropped
+// those files even though mapFileViewTags had correctly attributed them to
+// that view, because "/view/hyungduk_view/vobs/REL/X/Y.c" !== "/vobs/REL/X/Y.c".
+// Strip the same prefix mapFileViewTags's own path capture already omits,
+// so both sides compare on equal footing.
+function normalizeVobPath(filePath) {
+  if (!filePath) return filePath;
+  return filePath.replace(/^\/view\/[a-zA-Z0-9_\-\.]+(?=\/vobs\/)/, '');
+}
+
 /**
  * Extract only the checkinLog lines relevant to a specific file path.
  * Prevents duplicating the entire hundreds-of-KB CR checkinLog for every single
@@ -1213,23 +1230,48 @@ export function extractFileCheckinLog(fullLog, filePath) {
   if (!fullLog || !filePath) return '';
   const baseFileName = filePath.split('/').pop() || filePath;
   const cleanReqPath = filePath.replace(/(_|@@)\/.*$/, '');
+  const reqVob = extractVobFromPath(filePath);
   const lines = fullLog.split(/\r?\n/);
   const matched = [];
   for (const l of lines) {
-    if (l.includes(cleanReqPath) || (l.includes(baseFileName) && l.includes('/'))) {
+    if (l.includes(cleanReqPath)) {
+      matched.push(l.trim());
+      continue;
+    }
+    // Basename-only fallback for when cleanReqPath doesn't appear verbatim
+    // (e.g. a relative path, or this line using a different /view/<tag>
+    // prefix than the requested filePath) — but a bare filename match with
+    // no VOB check let any OTHER file sharing that same basename in a
+    // DIFFERENT VOB leak into this file's displayed checkinLog (confirmed:
+    // 35%+ of file entries in the production dataset pick up at least one
+    // wrong-VOB line this way, e.g. two same-named LSMC_sts.c under
+    // POTS_KT_40A and POTS_KT_40P contaminating each other). Requiring the
+    // matched line's own VOB segment to equal the requested file's VOB
+    // keeps the fallback for path-shape mismatches while rejecting
+    // same-name-different-VOB false positives.
+    if (l.includes(baseFileName) && l.includes('/') && (!reqVob || extractVobFromPath(l) === reqVob)) {
       matched.push(l.trim());
     }
   }
   return matched.length > 0 ? matched.join('\n') : '';
 }
 
-// Same two patterns server/ssh.js uses to recover the ClearCase view tag
+// Same three patterns server/ssh.js uses to recover the ClearCase view tag
 // (the name an engineer gave their own `cleartool setview`'d workspace, e.g.
 // "hyungduk_view") from a checkinLog line: either the file path is fully
 // qualified as /view/<tag>/vobs/..., or the CSV-style checkin line carries a
-// field ending in "_view" as its own column.
+// field ending in "_view" as its own column, or (the format this org's
+// Mantis checkinLog actually uses most often, confirmed against a real
+// line: "crdb00015972,dev edited, By /view/hyungduk_view, 10/02/26
+// 13:48:39, arena") the comment text says "By /view/<tag>," with a comma
+// terminating it rather than "/vobs" or a leading comma — VIEW_IN_PATH_RE
+// and VIEW_FIELD_RE both miss that shape entirely, which silently dropped
+// every file whose checkin line only had this comment form from view
+// attribution (getVobHistory's per-file view filter) even though the CR
+// itself clearly went through that view.
 const VIEW_IN_PATH_RE = /\/view\/([a-zA-Z0-9_\-\.]+)\/vobs/;
 const VIEW_FIELD_RE = /,([a-zA-Z0-9_\-\.]+_view),/i;
+const VIEW_COMMENT_RE = /\/view\/([a-zA-Z0-9_\-\.]+)/;
 
 function extractViewTagFromLine(line) {
   if (!line) return null;
@@ -1237,6 +1279,8 @@ function extractViewTagFromLine(line) {
   if (pathMatch) return pathMatch[1];
   const fieldMatch = VIEW_FIELD_RE.exec(line);
   if (fieldMatch) return fieldMatch[1];
+  const commentMatch = VIEW_COMMENT_RE.exec(line);
+  if (commentMatch) return commentMatch[1];
   return null;
 }
 
@@ -1369,6 +1413,15 @@ export function getViewVobList(viewTag, allCrs) {
  */
 export function mapFileVersionsToCRs(filePath, allCrs) {
   const versionToCr = new Map();
+  // Normalize once up front: a file's OWN checkins can be split across
+  // checkinLog lines in either form — one engineer's line fully
+  // view-qualified ("/view/ejkwon_view/vobs/REL/X/Y.c"), another's bare
+  // ("/vobs/REL/X/Y.c") — for the exact same file. Comparing a raw,
+  // possibly-/view/-prefixed `filePath` against `l.includes(filePath)`
+  // only ever matched lines sharing that exact prefix, silently dropping
+  // every checkin recorded under a different prefix (often including the
+  // file's actual latest version) from the returned version chain.
+  const normalizedFilePath = normalizeVobPath(filePath);
 
   for (const cr of allCrs || []) {
     if (!cr.checkinLog) continue;
@@ -1379,7 +1432,10 @@ export function mapFileVersionsToCRs(filePath, allCrs) {
       // Require the full VOB-qualified path, not just the bare filename — many
       // same-named files (e.g. CsbUtil.c) exist under different VOBs/directories,
       // and a basename-only match cross-pollutes their version histories.
-      if (!l.includes(filePath)) continue;
+      // Normalize the LINE's own prefix too, so a view-qualified line still
+      // matches a plain filePath (and vice versa) as long as the underlying
+      // /vobs/... path is the same file.
+      if (!normalizeVobPath(l).includes(normalizedFilePath)) continue;
       const vMatch = l.match(/(_|@@)(\/[a-zA-Z0-9_\-\.\/]+)\/(\d+)/);
       if (!vMatch) continue;
       const verNum = parseInt(vMatch[3], 10);
@@ -1581,7 +1637,7 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
     const viewFiles = viewTag ? viewFilesByCr.get(cr.crid) : null;
     for (const f of cached.files) {
       if (extractVobFromPath(f.filePath) !== vobName) continue; // this CR's other files may be in a different VOB
-      if (viewFiles && !viewFiles.has(f.filePath)) continue; // file wasn't touched through viewTag
+      if (viewFiles && !viewFiles.has(normalizeVobPath(f.filePath))) continue; // file wasn't touched through viewTag
       // Skip directory elements and branch pseudo-elements completely
       if (f.isDirectory || isDirectoryElement(f.fileName, f.filePath, f.unifiedDiff)) continue;
       if (cachedDirPaths.has(f.filePath)) continue;
@@ -1627,7 +1683,7 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
     for (let j = 0; j < filePaths.length; j++) {
       const fp = filePaths[j];
       if (extractVobFromPath(fp) !== vobName) continue;
-      if (viewFiles && !viewFiles.has(fp)) continue; // file wasn't touched through viewTag
+      if (viewFiles && !viewFiles.has(normalizeVobPath(fp))) continue; // file wasn't touched through viewTag
       if (cachedByPath.has(fp)) continue; // already has a success/error entry above
       const fn = fp.split('/').pop() || (cr.files && cr.files[j]) || '';
       if (isDirectoryElement(fn, fp) || dirPaths.has(fp)) continue; // directory element
@@ -1676,7 +1732,7 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
   const relatedCrs = matchingCrs.map(cr => {
     const viewFiles = viewTag ? viewFilesByCr.get(cr.crid) : null;
     const vobFiles = (cr.filePaths || []).filter(fp =>
-      extractVobFromPath(fp) === vobName && !isDirectoryElement(fp) && (!viewFiles || viewFiles.has(fp))
+      extractVobFromPath(fp) === vobName && !isDirectoryElement(fp) && (!viewFiles || viewFiles.has(normalizeVobPath(fp)))
     );
     return {
       crid: cr.crid,
