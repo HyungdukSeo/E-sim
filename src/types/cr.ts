@@ -198,4 +198,4 @@ export interface StatsData {
 }
 
 export type ViewMode = 'table' | 'grid' | 'split';
-export type ActiveTab = 'search' | 'analytics' | 'ai' | 'bookmarks' | 'vobHistory' | 'vobTree';
+export type ActiveTab = 'search' | 'analytics' | 'ai' | 'bookmarks' | 'vobHistory' | 'vobTree' | 'viewHistory' | 'vobCompare';

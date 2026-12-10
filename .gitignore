@@ -18,6 +18,7 @@ Thumbs.db
 
 # Large Database dumps & local settings
 data/cr_database.json
+data/cr_meta.json
 data/settings.json
 data/diff_cache/
 data/forced_text_files.json

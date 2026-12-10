@@ -28,12 +28,17 @@ export interface AlignedDiffResult {
   totalChanges: number;
 }
 
-export function computeAlignedDiff(leftText: string, rightText: string): AlignedDiffResult {
+export function computeAlignedDiff(leftText: string, rightText: string, ignoreWhitespace: boolean = false): AlignedDiffResult {
   if (!leftText && !rightText) {
     return { rows: [], chunks: [], totalChanges: 0 };
   }
 
-  const changes: Change[] = diffLines(leftText, rightText);
+  // jsdiff's own ignoreWhitespace trims leading/trailing whitespace per line
+  // and collapses runs of internal whitespace to one space before comparing
+  // — exactly "tabs vs 4 spaces" (and similar reformatting-only diffs)
+  // without touching the actual displayed text, which still renders with
+  // its real whitespace untouched below.
+  const changes: Change[] = diffLines(leftText, rightText, { ignoreWhitespace });
   const rows: AlignedDiffRow[] = [];
   const chunks: DiffChunk[] = [];
   let totalChanges = 0;

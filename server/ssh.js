@@ -66,6 +66,25 @@ export function getVobTags(filePath) {
   return tags;
 }
 
+// Same two patterns diff-cache.js's extractViewTagFromLine applies to
+// checkinLog lines, duplicated here (rather than imported) because
+// diff-cache.js already imports from this module — importing back would be
+// circular. Keep both copies in sync if the view-tag format ever changes.
+const VIEW_IN_PATH_RE = /\/view\/([a-zA-Z0-9_\-\.]+)\/vobs/;
+const VIEW_FIELD_RE = /,([a-zA-Z0-9_\-\.]+_view),/i;
+const VIEW_COMMENT_RE = /\/view\/([a-zA-Z0-9_\-\.]+)/; // lshistory %c comments say "By /view/<tag>", not ",/view/<tag>,"
+
+function extractViewTagFromLine(line) {
+  if (!line) return null;
+  const pathMatch = VIEW_IN_PATH_RE.exec(line);
+  if (pathMatch) return pathMatch[1];
+  const fieldMatch = VIEW_FIELD_RE.exec(line);
+  if (fieldMatch) return fieldMatch[1];
+  const commentMatch = VIEW_COMMENT_RE.exec(line);
+  if (commentMatch) return commentMatch[1];
+  return null;
+}
+
 /**
  * Accurately finds the corresponding checkinLog line for a filePath.
  * Prevents false matches where a common base filename (e.g. Makefile, UEnc.c)
@@ -438,12 +457,64 @@ async function probeEffectiveViews(conn, vobSubPath, uniqueViews) {
   return effectiveViews;
 }
 
+// cleartool's default %Nd format is "YYYYMMDD.HHMMSS" (no separators at
+// all) — reformat to the "YYYY-MM-DD" style every other author/date display
+// in this app already uses (CR dateSubmitted, checkinLog-derived dates),
+// so a version resolved via this live lookup doesn't stick out as a raw
+// ClearCase timestamp next to ones resolved via a CR. Falls back to the raw
+// string if it doesn't match the expected shape (a site with a customized
+// %Nd format, or no date history at all) rather than silently producing "".
+function formatLshistoryDate(raw) {
+  const m = /^(\d{4})(\d{2})(\d{2})\.\d{6}$/.exec(raw);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : raw;
+}
+
+// Plain ASCII text rather than control-character separators: a prior
+// version of this used \x1f/\x1e (ASCII Unit/Record Separator) to delimit
+// fields, which is the textbook-correct approach, but the remote shell this
+// org's ClearCase hosts actually invoke (a csh-flavored login shell, judging
+// by the "stty: standard input: Invalid argument" noise it always emits)
+// chokes on raw control bytes embedded in a quoted command string —
+// observed failure was the shell reporting "Unmatched '"/"Unmatched \"" and
+// the command never running at all. A record marker line plus one field per
+// output line survives that shell's quoting untouched, confirmed working
+// against the actual ClearCase servers.
+// Two forms of the same marker: the SHELL_FORM goes verbatim into the -fmt
+// argument text (where "\n" must be the two literal characters backslash-n,
+// for cleartool's own format-string parser to turn into a newline — NOT a
+// real newline character, which would make this constant inconsistent with
+// the %Vn\n%u\n%Nd\n%c literal-backslash-n sequences before it in that same
+// argument and apparently confuses cleartool into emitting nothing at all);
+// the PARSE_FORM is what that real output actually contains once cleartool
+// has expanded its own \n's into real newlines, used to split it back apart.
+const LSHISTORY_RECORD_SEP_SHELL = '\\n===RECSEP===\\n';
+const LSHISTORY_RECORD_SEP_PARSE = '\n===RECSEP===\n';
+
 /**
- * List every /main/N version number ClearCase has recorded for one file, via
- * `cleartool lshistory -fmt "%Vn\n"`. Tries each candidate view (same
- * view-detection order as the diff path) until one returns a non-empty result.
- * Used by the "compare N versions side-by-side" feature to offer the user a
- * pickable version list instead of only ever showing N vs N-1.
+ * List every /main/N version ClearCase has recorded for one file, via
+ * `cleartool lshistory -fmt "%Vn\n%u\n%Nd\n%c\n===RECSEP===\n"`. Tries each
+ * candidate view (same view-detection order as the diff path) until one
+ * returns a non-empty result. Used by the "compare N versions side-by-side"
+ * feature to offer the user a pickable version list instead of only ever
+ * showing N vs N-1, AND by the file-version-chain route to fill in
+ * author/view/date for versions that have no attributing CR at all (a
+ * checkin with no crdb### in its comment never appears in any CR's
+ * checkinLog, so the CR-based attribution path has no way to know it
+ * exists) — ClearCase's own history is the only source of truth for those.
+ *
+ * `%u`/`%Nd` are ClearCase's own checked-in-by user and date; `%c` is the
+ * raw comment text, which at this org routinely embeds the ACTUAL
+ * ClearCase view tag the checkin ran through (e.g. "dev edited, By
+ * /view/ejkwon_view, ...") — more reliable than %u for "who", since %u is
+ * often a shared/generic account like "dev" while the view name maps to an
+ * individual. viewTag extraction reuses the exact same patterns
+ * extractViewTagFromLine in diff-cache.js applies to checkinLog lines, so a
+ * version's view comes out identical whether it was resolved via a CR or
+ * via this direct history lookup. Each record's first 3 lines are always
+ * exactly %Vn/%u/%Nd (none of those can contain a newline); everything from
+ * line 4 up to the record marker is treated as the (possibly multi-line)
+ * comment, so a comment that itself contains a blank line or wraps can't
+ * desync the parser the way a single fixed-field-count split would.
  */
 export async function fetchFileVersionHistorySSH(configOrServers, filePath, checkinLog = '', options = {}) {
   const servers = normalizeServerList(configOrServers);
@@ -465,20 +536,38 @@ export async function fetchFileVersionHistorySSH(configOrServers, filePath, chec
       await execSSHBuffer(conn, `/bin/sh -c 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:$PATH; cleartool startview "${effectiveViews[0]}" 2>/dev/null || true'`, 2500);
 
       const envPrefix = 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:/usr/local/bin:/usr/bin:/bin:$PATH;';
+      const fmt = `%Vn\\n%u\\n%Nd\\n%c${LSHISTORY_RECORD_SEP_SHELL}`;
       let versions = [];
+      let detail = new Map(); // version number -> { user, date, comment, viewTag }
       for (const v of effectiveViews.length ? effectiveViews : [null]) {
         const target = v ? `/view/${v}${vobSubPath}` : vobSubPath;
-        const cmd = `/bin/sh -c '${envPrefix} cleartool lshistory -fmt "%Vn\\n" "${target}" 2>/dev/null'`;
+        const cmd = `/bin/sh -c '${envPrefix} cleartool lshistory -fmt "${fmt}" "${target}" 2>/dev/null'`;
         const { buffer } = await execSSHBuffer(conn, cmd, 6000);
-        const out = buffer.toString('utf8').trim();
-        if (!out) continue;
-        // %Vn prints each version's branch-relative number, e.g. "/main/8" — keep only the trailing integer.
-        versions = out.split(/\r?\n/)
-          .map(line => {
-            const m = line.trim().match(/(\d+)\s*$/);
-            return m ? parseInt(m[1], 10) : null;
-          })
-          .filter(n => n !== null);
+        const out = buffer.toString('utf8');
+        if (!out.trim()) continue;
+
+        versions = [];
+        detail = new Map();
+        for (const record of out.split(LSHISTORY_RECORD_SEP_PARSE)) {
+          if (!record.trim()) continue;
+          const lines = record.split('\n');
+          const verField = lines[0];
+          const user = lines[1];
+          const date = lines[2];
+          const comment = lines.slice(3).join('\n');
+          const m = verField && verField.trim().match(/(\d+)\s*$/);
+          if (!m) continue;
+          const verNum = parseInt(m[1], 10);
+          versions.push(verNum);
+          if (!detail.has(verNum)) {
+            detail.set(verNum, {
+              user: (user || '').trim(),
+              date: formatLshistoryDate((date || '').trim()),
+              comment: comment.trim(),
+              viewTag: extractViewTagFromLine(comment)
+            });
+          }
+        }
         if (versions.length > 0) break;
       }
 
@@ -492,6 +581,7 @@ export async function fetchFileVersionHistorySSH(configOrServers, filePath, chec
         filePath: vobSubPath,
         versions,
         latestVersion: versions[versions.length - 1],
+        details: Object.fromEntries(detail),
         serverHost: server.host,
         serverName: server.name || server.host
       };

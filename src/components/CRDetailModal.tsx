@@ -97,10 +97,11 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
   const autoFetchedCridRef = useRef<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     setCurrentCR(cr);
     if (!cr || isNonCrRecord(cr)) {
       autoFetchedCridRef.current = null;
-      return;
+      return () => { cancelled = true; };
     }
     // "VOB 생성" CRs have no Check-in Log by nature, so an empty filePaths list
     // is not a reason to re-fetch them.
@@ -109,10 +110,9 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
       !cr.detailsFetched ||
       !Array.isArray(cr.details?.attachments) ||
       (expectsCheckinFiles && !cr.filePaths?.length);
-    if (!needsDetails || autoFetchedCridRef.current === cr.crid) return;
+    if (!needsDetails || autoFetchedCridRef.current === cr.crid) return () => { cancelled = true; };
 
     autoFetchedCridRef.current = cr.crid;
-    let cancelled = false;
     setLoadingDetails(true);
     fetchCRDetail(cr.crid, mantisUrl)
       .then(res => {
@@ -678,6 +678,8 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
         onClose={() => setDiffTargetFile(null)}
         filePath={diffTargetFile || ''}
         checkinLog={crItem.checkinLog}
+        reporter={crItem.reporter}
+        dateSubmitted={crItem.dateSubmitted}
         sshConfig={sshConfig}
         sshServers={sshServers}
         onOpenSettings={onOpenSettings}

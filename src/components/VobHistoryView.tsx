@@ -38,22 +38,8 @@ import { SideBySideDiffViewer } from './SideBySideDiffViewer';
 import { MultiVersionDiffViewer } from './MultiVersionDiffViewer';
 import { copyToClipboard } from '../utils/clipboard';
 import { isDirectoryElement, isBinaryFile, isForcedTextFile } from '../utils/fileUtils';
+import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
 
-function decodeBase64WithEncoding(base64Str?: string, fallbackStr?: string, encoding: string = 'euc-kr'): string {
-  if (!base64Str) return fallbackStr || '';
-  try {
-    const binary = atob(base64Str);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const decoder = new TextDecoder(encoding);
-    return decoder.decode(bytes);
-  } catch (err) {
-    console.warn(`[TextDecoder Error (${encoding})]`, err);
-    return fallbackStr || '';
-  }
-}
 
 function getFileIcon(fileName: string) {
   if (isBinaryFile(fileName)) {
@@ -155,7 +141,7 @@ async function downloadAllVersionsZip(fileName: string, chain: FileVersionChainI
 
 
 // Shows the FULL version chain (0..latest) for one file
-const FileVersionChainPanel: React.FC<{
+export const FileVersionChainPanel: React.FC<{
   filePath: string;
   checkinLog?: string;
   sshConfig?: SSHConfig;
@@ -195,6 +181,16 @@ const FileVersionChainPanel: React.FC<{
 
   const fileName = filePath.split('/').pop() || filePath;
 
+  const formatVersionSubtitle = (item: FileVersionChainItem | undefined) => {
+    if (!item) return undefined;
+    const date = item.dateSubmitted || item.lastUpdated;
+    // viewTag (the ClearCase workspace actually stamped on this checkin
+    // line, e.g. "hyungduk_view") rather than reporter — reporter is who
+    // filed the Mantis CR, not necessarily who ran this exact checkin.
+    const parts = [item.viewTag, date].filter(Boolean);
+    return parts.length ? parts.join(' · ') : undefined;
+  };
+
   const handleDownloadZip = async () => {
     if (!chain || chain.length === 0 || isZipping) return;
     try {
@@ -211,7 +207,7 @@ const FileVersionChainPanel: React.FC<{
   useEffect(() => {
     let cancelled = false;
     setLoadingChain(true);
-    fetchFileVersionChain(filePath)
+    fetchFileVersionChain(filePath, checkinLog, sshConfig)
       .then(res => {
         if (!cancelled && res.ok && res.chain) {
           setChain(res.chain);
@@ -249,6 +245,22 @@ const FileVersionChainPanel: React.FC<{
             if (r.content || r.base64) hasAny = true;
           }
           setContents(next);
+          // Auto-pick each version's encoding from its own bytes rather than
+          // leaving every column on the single global default — a file that
+          // moved from EUC-KR to UTF-8 partway through its history (or vice
+          // versa) needs a per-version answer, not one encoding for the
+          // whole chain. Only fills in versions the user hasn't already
+          // overridden via the per-column dropdown, so a manual choice made
+          // before this chain reloads (e.g. re-opening the same file) survives.
+          setColumnEncodings(prev => {
+            const merged = { ...prev };
+            for (const r of res.results || []) {
+              if (merged[r.version] === undefined) {
+                merged[r.version] = detectEncoding(r.base64);
+              }
+            }
+            return merged;
+          });
           if (hasAny && onVersionLoaded) {
             onVersionLoaded();
           }
@@ -300,6 +312,30 @@ const FileVersionChainPanel: React.FC<{
   const handleSwap = () => {
     setLeftVersion(currentRight);
     setRightVersion(currentLeft);
+  };
+
+  // Per-pane encoding badge for the 2-Way view: shows the auto-detected (or
+  // manually overridden) encoding for THIS SPECIFIC version, since the two
+  // panes can legitimately be on different encodings (a file that switched
+  // from EUC-KR to UTF-8 partway through its history). Doubles as a
+  // dropdown so a wrong auto-detection — rare, but possible for short or
+  // ambiguous byte sequences — can be corrected per-pane without touching
+  // the other side.
+  const renderEncodingBadge = (version: number, colorClass: string) => {
+    const enc = columnEncodings[version] || globalEncoding;
+    return (
+      <select
+        value={enc}
+        onChange={e => setColumnEncodings(prev => ({ ...prev, [version]: e.target.value }))}
+        className={`text-[9px] font-mono px-1 py-0.2 rounded border bg-transparent outline-none cursor-pointer shrink-0 ${colorClass}`}
+        title={`v${version} 인코딩 (자동 판별됨 — 깨져 보이면 직접 변경하세요)`}
+      >
+        <option value="euc-kr" className="bg-slate-900 text-slate-200">EUC-KR</option>
+        <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
+        <option value="windows-949" className="bg-slate-900 text-slate-200">CP949</option>
+        <option value="iso-8859-1" className="bg-slate-900 text-slate-200">Latin-1</option>
+      </select>
+    );
   };
 
   // Render navigation toolbar (Step timeline & Dropdown)
@@ -374,7 +410,7 @@ const FileVersionChainPanel: React.FC<{
         <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300 px-3 pt-2.5 pb-1">
           <div className="flex items-center gap-2 truncate min-w-0">
             <History className="w-3.5 h-3.5 text-mantis-400 shrink-0" />
-            <span className="truncate">전체 버전 이력 (0 ~ {chain.length - 1})</span>
+            <span className="truncate">전체 버전 이력 ({chain[0].version} ~ {chain[chain.length - 1].version})</span>
 
             {/* View Mode Switcher */}
             <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] ml-2 shrink-0">
@@ -504,8 +540,12 @@ const FileVersionChainPanel: React.FC<{
               rightContent={rightDecoded}
               leftTitle={`@@/main/${currentLeft}`}
               rightTitle={`@@/main/${currentRight}`}
+              leftSubtitle={formatVersionSubtitle(leftItem)}
+              rightSubtitle={formatVersionSubtitle(rightItem)}
               leftCrid={leftItem?.crid}
               rightCrid={rightItem?.crid}
+              leftEncodingBadge={renderEncodingBadge(currentLeft, 'border-rose-700/50 text-rose-300')}
+              rightEncodingBadge={renderEncodingBadge(currentRight, 'border-emerald-700/50 text-emerald-300')}
               wrapLines={wrapLines}
               onDownloadLeft={() => downloadTextFile(`${fileName}.v${currentLeft}`, leftDecoded)}
               onDownloadRight={() => downloadTextFile(`${fileName}.v${currentRight}`, rightDecoded)}
@@ -547,7 +587,7 @@ const FileVersionChainPanel: React.FC<{
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-bold font-mono text-slate-100 truncate">{fileName}</span>
                       <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-mono">
-                        전체 버전 0 ~ {chain.length - 1} ({chain.length}개)
+                        전체 버전 {chain[0].version} ~ {chain[chain.length - 1].version} ({chain.length}개)
                       </span>
 
                       {/* Modal Mode Switcher */}
@@ -684,8 +724,12 @@ const FileVersionChainPanel: React.FC<{
                       rightContent={rightDecoded}
                       leftTitle={`@@/main/${currentLeft}`}
                       rightTitle={`@@/main/${currentRight}`}
+                      leftSubtitle={formatVersionSubtitle(leftItem)}
+                      rightSubtitle={formatVersionSubtitle(rightItem)}
                       leftCrid={leftItem?.crid}
                       rightCrid={rightItem?.crid}
+                      leftEncodingBadge={renderEncodingBadge(currentLeft, 'border-rose-700/50 text-rose-300')}
+                      rightEncodingBadge={renderEncodingBadge(currentRight, 'border-emerald-700/50 text-emerald-300')}
                       wrapLines={wrapLines}
                       onDownloadLeft={() => downloadTextFile(`${fileName}.v${currentLeft}`, leftDecoded)}
                       onDownloadRight={() => downloadTextFile(`${fileName}.v${currentRight}`, rightDecoded)}
@@ -724,6 +768,7 @@ const VobListPanel: React.FC<{
   loading: boolean;
   onSelect: (vob: string) => void;
 }> = ({ vobs, loading, onSelect }) => {
+  const title = 'VOB 목록';
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -737,7 +782,7 @@ const VobListPanel: React.FC<{
       <div className="p-4 border-b border-slate-800 space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
           <GitBranch className="w-4 h-4 text-mantis-400" />
-          <span>VOB 목록</span>
+          <span>{title}</span>
           <span className="text-[11px] font-mono text-slate-500">({vobs.length.toLocaleString()}개)</span>
         </div>
         <div className="relative">
@@ -860,6 +905,7 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
       setSelectedVob(initialVob);
       loadHistory(initialVob);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialVob]);
 
   useEffect(() => {

@@ -11,7 +11,19 @@ interface SideBySideDiffViewerProps {
   rightSubtitle?: string;
   leftCrid?: string | null;
   rightCrid?: string | null;
+  // Rendered next to the CR badge — the encoding this pane's content was
+  // decoded with (so the user can tell at a glance "this side auto-picked
+  // EUC-KR / UTF-8" without opening a dropdown), typically a small label +
+  // the dropdown that lets them override it.
+  leftEncodingBadge?: React.ReactNode;
+  rightEncodingBadge?: React.ReactNode;
   wrapLines?: boolean;
+  // When true, a line whose only difference from its counterpart is
+  // whitespace (tabs vs spaces, indentation width, trailing spaces) is
+  // treated as unchanged rather than flagged as a diff — opt-in per caller
+  // since callers comparing two versions of the SAME file's real edit
+  // history generally want every byte difference visible.
+  ignoreWhitespace?: boolean;
   onDownloadLeft?: () => void;
   onDownloadRight?: () => void;
   onSwap?: () => void;
@@ -28,7 +40,10 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   rightSubtitle,
   leftCrid,
   rightCrid,
+  leftEncodingBadge,
+  rightEncodingBadge,
   wrapLines = false,
+  ignoreWhitespace = false,
   onDownloadLeft,
   onDownloadRight,
   onSwap
@@ -37,8 +52,8 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   const [currentChunkIndex, setCurrentChunkIndex] = useState<number>(-1);
 
   const { rows, chunks, totalChanges } = useMemo(() => {
-    return computeAlignedDiff(leftContent, rightContent);
-  }, [leftContent, rightContent]);
+    return computeAlignedDiff(leftContent, rightContent, ignoreWhitespace);
+  }, [leftContent, rightContent, ignoreWhitespace]);
 
   // Navigate to chunk
   const jumpToChunk = (index: number) => {
@@ -117,6 +132,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
                 CR #{leftCrid}
               </span>
             )}
+            {leftEncodingBadge}
             {leftSubtitle && <span className="text-[10px] text-slate-500 font-mono truncate">{leftSubtitle}</span>}
           </div>
           {onDownloadLeft && (
@@ -145,6 +161,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
                 CR #{rightCrid}
               </span>
             )}
+            {rightEncodingBadge}
             {rightSubtitle && <span className="text-[10px] text-slate-500 font-mono truncate">{rightSubtitle}</span>}
           </div>
           {onDownloadRight && (

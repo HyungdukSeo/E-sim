@@ -18,7 +18,9 @@ import {
   Search,
   FileCode2,
   CheckCircle2,
-  Server
+  Server,
+  User,
+  Clock
 } from 'lucide-react';
 import { diffLines, diffWordsWithSpace } from 'diff';
 import { SSHConfig, DiffResult } from '../types/cr';
@@ -32,6 +34,8 @@ interface DiffViewerModalProps {
   onClose: () => void;
   filePath: string;
   checkinLog?: string;
+  reporter?: string;
+  dateSubmitted?: string;
   sshConfig?: SSHConfig;
   sshServers?: SSHConfig[];
   onOpenSettings?: () => void;
@@ -52,6 +56,8 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
   onClose,
   filePath,
   checkinLog,
+  reporter,
+  dateSubmitted,
   sshConfig,
   sshServers,
   onOpenSettings
@@ -549,6 +555,18 @@ export const DiffViewerModal: React.FC<DiffViewerModalProps> = ({
                   <span className="px-2 py-0.5 rounded-md bg-indigo-950/60 border border-indigo-500/40 text-[10px] font-mono text-indigo-300 flex items-center gap-1">
                     <Server className="w-3 h-3 text-indigo-400" />
                     <span>{diffData.serverName || diffData.serverHost}</span>
+                  </span>
+                )}
+                {reporter && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300 flex items-center gap-1">
+                    <User className="w-3 h-3 text-slate-400" />
+                    <span>{reporter}</span>
+                  </span>
+                )}
+                {dateSubmitted && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300 flex items-center gap-1">
+                    <Clock className="w-3 h-3 text-slate-400" />
+                    <span>{dateSubmitted}</span>
                   </span>
                 )}
               </div>

@@ -380,7 +380,7 @@ export interface VobRelatedCR {
   isPartial: boolean;
 }
 
-export async function fetchVobHistory(vob: string): Promise<{
+export async function fetchVobHistory(vob: string, viewTag?: string | null): Promise<{
   ok: boolean;
   vob: string;
   totalCrs: number;
@@ -390,7 +390,78 @@ export async function fetchVobHistory(vob: string): Promise<{
   relatedCrs?: VobRelatedCR[];
   entries: VobHistoryEntry[];
 }> {
-  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/history`);
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/history`, {
+    params: viewTag ? { viewTag } : undefined
+  });
+  return resp.data;
+}
+
+// ClearCase-view-centric browsing: list every distinct view tag (e.g.
+// "hyungduk_view") seen across all CRs' checkinLogs, and drill into which
+// VOBs one view touched — the entry points for the "View 변경이력" tab.
+export interface ViewListItem {
+  view: string;
+  crCount: number;
+  vobCount: number;
+}
+
+export async function fetchViewList(): Promise<{ ok: boolean; views: ViewListItem[] }> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/views`);
+  return resp.data;
+}
+
+export async function fetchViewVobList(view: string): Promise<{ ok: boolean; view: string; vobs: VobListItem[] }> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/views/${encodeURIComponent(view)}/vobs`);
+  return resp.data;
+}
+
+// "VOB 비교" tab: diff two VOBs branched from the same (or any) BASE down to
+// just the files that actually differ between them — e.g. B and C both split
+// off A, and changes made in B never got (correctly) merged into C.
+export interface VobCompareFileSide {
+  hasHistory: boolean;
+  crid?: string;
+  reporter?: string;
+  // ClearCase view tag stamped on this checkin line — see FileVersionChainItem.
+  viewTag?: string | null;
+  dateSubmitted?: string;
+  version?: number;
+  checkinLog?: string;
+  content?: string;
+  base64?: string;
+}
+
+export interface VobCompareFile {
+  filePath: string;
+  fileName: string;
+  a: VobCompareFileSide;
+  b: VobCompareFileSide;
+}
+
+// Starts a VOB compare in the background on the server (one SSH round-trip
+// per file per side, so this can run long) and returns a requestId to poll
+// for progress/results with fetchVobCompareProgress — see that route's
+// comment in server/index.js for why this isn't one blocking request.
+export async function startVobCompare(
+  vobA: string,
+  vobB: string,
+  sshConfig?: SSHConfig,
+  sshServers?: SSHConfig[]
+): Promise<{ ok: boolean; requestId: string }> {
+  const resp = await axios.post(`${API_BASE}/diff-cache/vobs/compare`, { vobA, vobB, sshConfig, sshServers });
+  return resp.data;
+}
+
+export async function fetchVobCompareProgress(requestId: string, signal?: AbortSignal): Promise<{
+  ok: boolean;
+  done: number;
+  total: number;
+  files: VobCompareFile[];
+  filesSkipped: Array<{ filePath: string; error: string }>;
+  finished: boolean;
+  error: string | null;
+}> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/compare/${requestId}/progress`, { signal });
   return resp.data;
 }
 
@@ -419,16 +490,29 @@ export async function collectVobUncachedCRs(vob: string, crids: string[], target
 export interface FileVersionChainItem {
   version: number;
   crid: string | null;
+  reporter?: string | null;
+  // ClearCase view tag actually stamped on this checkin line (e.g.
+  // "hyungduk_view") — distinct from `reporter` (who filed the Mantis CR,
+  // not necessarily who ran the checkin). Null when this line's checkinLog
+  // format carries no view field at all.
+  viewTag?: string | null;
+  dateSubmitted?: string | null;
+  lastUpdated?: string | null;
   cached: { unifiedDiff: string; oldVersion: string; newVersion: string } | null;
 }
 
-export async function fetchFileVersionChain(filePath: string): Promise<{
+export async function fetchFileVersionChain(
+  filePath: string,
+  checkinLog?: string,
+  sshConfig?: SSHConfig,
+  sshServers?: SSHConfig[]
+): Promise<{
   ok: boolean;
   filePath: string;
   latestVersion: number | null;
   chain: FileVersionChainItem[];
 }> {
-  const resp = await axios.get(`${API_BASE}/diff-cache/file-version-chain`, { params: { filePath } });
+  const resp = await axios.post(`${API_BASE}/diff-cache/file-version-chain`, { filePath, checkinLog, sshConfig, sshServers });
   return resp.data;
 }
 

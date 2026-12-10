@@ -948,6 +948,8 @@ export const AIAgentModal: React.FC<AIAgentModalProps> = ({
         onClose={() => setDiffTargetFile(null)}
         filePath={diffTargetFile || ''}
         checkinLog={previewCR?.checkinLog}
+        reporter={previewCR?.reporter}
+        dateSubmitted={previewCR?.dateSubmitted}
         sshConfig={sshConfig}
         sshServers={sshServers}
         onOpenSettings={onOpenSettings}
