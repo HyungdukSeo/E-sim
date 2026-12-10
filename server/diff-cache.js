@@ -1909,14 +1909,51 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
   const results = [];
   const filesSkipped = [];
 
-  // Fetch a file this side DOES have a CR attribution for — the version that
-  // attribution names, which is "whatever the latest tracked CR left there".
+  // Fetch a file this side DOES have a CR attribution for. CR checkinLogs
+  // only ever record versions a tracked CR actually checked in — a checkin
+  // made directly by vobadm (or anyone bypassing Mantis) bumps the VOB's
+  // real /main/N past info.newVersion with no CR to tell us about it, so
+  // trusting info.newVersion alone silently compares against a stale
+  // version (confirmed: SSW_KTC4_50A's UEnc.h sits at /main/6 live while its
+  // last CR only attributes /main/4). Asking lshistory for this file's
+  // actual latest version and using whichever is higher closes that gap —
+  // it only ever raises the version compared, never lowers it below what
+  // the CR attribution already guarantees.
   const fetchAttributedSide = async info => {
     if (!info) return null;
     try {
-      const res = await fetchFileVersionsSSH(sshServers, info.filePath, info.checkinLog, [info.newVersion], { priority: 'normal' });
-      const match = res.results?.find(r => r.version === info.newVersion);
-      return match ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory } : null;
+      let targetVersion = info.newVersion;
+      // When lshistory shows a later version than the CR attributes (a
+      // vobadm/direct checkin with no CR behind it), that later version's
+      // own real author/date/view must replace info's — otherwise the UI
+      // ends up showing "compared at /main/5" right next to the CR's
+      // /main/4 checkin date, which reads as if a stale version was used
+      // even though the content fetched below is actually /main/5's.
+      let liveDetail = null;
+      try {
+        const historyRes = await fetchFileVersionHistorySSH(sshServers, info.filePath, info.checkinLog, { priority: 'normal' });
+        if (historyRes.ok && typeof historyRes.latestVersion === 'number' && historyRes.latestVersion > targetVersion) {
+          targetVersion = historyRes.latestVersion;
+          liveDetail = historyRes.details?.[targetVersion] || null;
+        }
+      } catch (_) {
+        // lshistory lookup failed — fall back to the CR-attributed version rather than failing the whole comparison
+      }
+      const res = await fetchFileVersionsSSH(sshServers, info.filePath, info.checkinLog, [targetVersion], { priority: 'normal' });
+      const match = res.results?.find(r => r.version === targetVersion);
+      if (!match) return null;
+      return {
+        content: match.content,
+        base64: match.base64,
+        byteLength: match.byteLength,
+        isDirectory: match.isDirectory,
+        version: targetVersion,
+        // Only set when the version was bumped past the CR's — null means
+        // "use info's own reporter/viewTag/dateSubmitted as before".
+        liveReporter: liveDetail?.user || null,
+        liveViewTag: liveDetail?.viewTag || null,
+        liveDate: liveDetail?.date || null
+      };
     } catch (err) {
       return { error: err.message };
     }
@@ -1979,16 +2016,24 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
         const identical = contentA === contentB;
         if (identical) return null;
 
+        // sideX.liveReporter/liveViewTag/liveDate are only set when
+        // fetchAttributedSide bumped the compared version past what the CR
+        // attributes (see its comment) — in that case the CR's own
+        // reporter/viewTag/dateSubmitted describe a checkin that is NOT the
+        // version actually being compared here and must not be shown next
+        // to it, or the UI looks like it compared a stale version.
+        const wasBumpedA = infoA && sideA && sideA.version !== infoA.newVersion;
+        const wasBumpedB = infoB && sideB && sideB.version !== infoB.newVersion;
         return {
           filePath: relativePath,
           fileName: relativePath.split('/').pop() || relativePath,
           a: infoA
             ? {
-                crid: infoA.crid,
-                reporter: infoA.reporter,
-                viewTag: infoA.viewTag,
-                dateSubmitted: infoA.dateSubmitted,
-                version: infoA.newVersion,
+                crid: wasBumpedA ? null : infoA.crid,
+                reporter: wasBumpedA ? (sideA.liveReporter || null) : infoA.reporter,
+                viewTag: wasBumpedA ? (sideA.liveViewTag || null) : infoA.viewTag,
+                dateSubmitted: wasBumpedA ? (sideA.liveDate || '') : infoA.dateSubmitted,
+                version: sideA?.version ?? infoA.newVersion,
                 checkinLog: infoA.checkinLog,
                 hasHistory: true,
                 content: contentA,
@@ -1998,11 +2043,11 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
             : { hasHistory: false, content: contentA, base64: sideA?.base64 || '', absolutePath: sideA?.absolutePath },
           b: infoB
             ? {
-                crid: infoB.crid,
-                reporter: infoB.reporter,
-                viewTag: infoB.viewTag,
-                dateSubmitted: infoB.dateSubmitted,
-                version: infoB.newVersion,
+                crid: wasBumpedB ? null : infoB.crid,
+                reporter: wasBumpedB ? (sideB.liveReporter || null) : infoB.reporter,
+                viewTag: wasBumpedB ? (sideB.liveViewTag || null) : infoB.viewTag,
+                dateSubmitted: wasBumpedB ? (sideB.liveDate || '') : infoB.dateSubmitted,
+                version: sideB?.version ?? infoB.newVersion,
                 checkinLog: infoB.checkinLog,
                 hasHistory: true,
                 content: contentB,

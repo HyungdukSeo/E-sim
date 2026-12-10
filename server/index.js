@@ -1045,6 +1045,20 @@ app.post('/api/diff-cache/vobs/compare', async (req, res) => {
   }
 });
 
+// Strip each file's full content/base64 before sending the list over the
+// wire — the UI only ever renders those for whichever single file the user
+// has clicked on (see the /file route below), but this /progress route gets
+// polled every second for a comparison that can run for minutes and pile up
+// hundreds of differing files. Re-serializing every file's full content on
+// every single poll made the response (and job.files, which it points at
+// without copying) balloon well past V8's string length limit, crashing the
+// route with "RangeError: Invalid string length" and, worse, burning enough
+// memory retrying that it could take the whole process down with it.
+function toLiteCompareFile(f) {
+  const stripSide = side => side && ({ ...side, content: undefined, base64: undefined });
+  return { ...f, a: stripSide(f.a), b: stripSide(f.b) };
+}
+
 app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
   const job = vobCompareJobs.get(req.params.requestId);
   if (!job) {
@@ -1054,7 +1068,7 @@ app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
     ok: true,
     done: job.done,
     total: job.total,
-    files: job.files,
+    files: job.files.map(toLiteCompareFile),
     filesSkipped: job.filesSkipped,
     finished: job.finished,
     error: job.error
@@ -1068,6 +1082,23 @@ app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
     job.cleanupScheduled = true;
     setTimeout(() => vobCompareJobs.delete(req.params.requestId), 30000);
   }
+});
+
+// Full content (content + base64) for exactly one already-found differing
+// file, fetched on demand when the user opens it in the diff viewer — kept
+// out of /progress so that route never has to re-serialize every file's
+// full content on every poll (see toLiteCompareFile above).
+app.get('/api/diff-cache/vobs/compare/:requestId/file', (req, res) => {
+  const job = vobCompareJobs.get(req.params.requestId);
+  if (!job) {
+    return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
+  }
+  const { filePath } = req.query;
+  const file = job.files.find(f => f.filePath === filePath);
+  if (!file) {
+    return res.status(404).json({ ok: false, error: '해당 파일을 찾을 수 없습니다.' });
+  }
+  res.json({ ok: true, file });
 });
 
 // Full version chain for one file (0..latest), with each version's producing CR

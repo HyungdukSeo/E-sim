@@ -29,6 +29,7 @@ import {
   collectVobUncachedCRs,
   startVobCompare,
   fetchVobCompareProgress,
+  fetchVobCompareFile,
   VobListItem,
   VobTreeFlatNode,
   VobCompareFile
@@ -298,11 +299,32 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
   const [leftEncoding, setLeftEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
   const [rightEncoding, setRightEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
   const [historySide, setHistorySide] = useState<{ side: 'a' | 'b'; filePath: string; checkinLog?: string } | null>(null);
+  const [loadingFileContent, setLoadingFileContent] = useState(false);
+  const activeRequestIdRef = useRef<string | null>(null);
 
-  const handleSelectFile = (f: VobCompareFile) => {
+  // files from fetchVobCompareProgress never carry content/base64 (see
+  // server/index.js's toLiteCompareFile) — fetch the full content for
+  // exactly this one file, on demand, instead of every found file on every
+  // poll tick.
+  const handleSelectFile = async (f: VobCompareFile) => {
     setSelectedFile(f);
     setLeftEncoding(detectEncoding(f.a.base64));
     setRightEncoding(detectEncoding(f.b.base64));
+    const requestId = activeRequestIdRef.current;
+    if (!requestId) return;
+    setLoadingFileContent(true);
+    try {
+      const res = await fetchVobCompareFile(requestId, f.filePath);
+      if (res.ok && res.file) {
+        setSelectedFile(res.file);
+        setLeftEncoding(detectEncoding(res.file.a.base64));
+        setRightEncoding(detectEncoding(res.file.b.base64));
+      }
+    } catch (_) {
+      // Keep the lite (content-less) selection on failure rather than blocking selection entirely
+    } finally {
+      setLoadingFileContent(false);
+    }
   };
 
   useEffect(() => {
@@ -418,6 +440,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
         return;
       }
       const { requestId } = start;
+      activeRequestIdRef.current = requestId;
       // Poll until finished or the user stops it. 1s is frequent enough to
       // feel live without hammering the server for a job that can easily
       // take tens of seconds to minutes (one SSH round-trip per file).
@@ -783,6 +806,12 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                 </div>
               </div>
               <div className="flex-1 min-h-0 p-2">
+                {loadingFileContent ? (
+                  <div className="flex items-center justify-center h-full text-slate-400 text-sm gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    파일 내용을 불러오는 중...
+                  </div>
+                ) : (
                 <SideBySideDiffViewer
                   leftContent={decodeBase64WithEncoding(selectedFile.a.base64, selectedFile.a.content, leftEncoding)}
                   rightContent={decodeBase64WithEncoding(selectedFile.b.base64, selectedFile.b.content, rightEncoding)}
@@ -794,6 +823,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                   rightCrid={selectedFile.b.crid}
                   ignoreWhitespace
                 />
+                )}
               </div>
             </div>
           </div>,

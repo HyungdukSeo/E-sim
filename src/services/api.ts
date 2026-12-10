@@ -458,6 +458,9 @@ export async function startVobCompare(
   return resp.data;
 }
 
+// files[].a/b here never carry content/base64 — see toLiteCompareFile in
+// server/index.js. Fetch a given file's full content on demand with
+// fetchVobCompareFile when the user actually opens it in the diff viewer.
 export async function fetchVobCompareProgress(requestId: string, signal?: AbortSignal): Promise<{
   ok: boolean;
   done: number;
@@ -468,6 +471,20 @@ export async function fetchVobCompareProgress(requestId: string, signal?: AbortS
   error: string | null;
 }> {
   const resp = await axios.get(`${API_BASE}/diff-cache/vobs/compare/${requestId}/progress`, { signal });
+  return resp.data;
+}
+
+// Fetches the full content/base64 for one already-found differing file —
+// kept out of fetchVobCompareProgress so polling never re-sends every
+// found file's full content on every tick (see server/index.js for why).
+export async function fetchVobCompareFile(requestId: string, filePath: string): Promise<{
+  ok: boolean;
+  file?: VobCompareFile;
+  error?: string;
+}> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/compare/${requestId}/file`, {
+    params: { filePath }
+  });
   return resp.data;
 }
 
