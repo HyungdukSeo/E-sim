@@ -18,6 +18,12 @@ interface SideBySideDiffViewerProps {
   leftEncodingBadge?: React.ReactNode;
   rightEncodingBadge?: React.ReactNode;
   wrapLines?: boolean;
+  // When true, a line whose only difference from its counterpart is
+  // whitespace (tabs vs spaces, indentation width, trailing spaces) is
+  // treated as unchanged rather than flagged as a diff — opt-in per caller
+  // since callers comparing two versions of the SAME file's real edit
+  // history generally want every byte difference visible.
+  ignoreWhitespace?: boolean;
   onDownloadLeft?: () => void;
   onDownloadRight?: () => void;
   onSwap?: () => void;
@@ -37,6 +43,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   leftEncodingBadge,
   rightEncodingBadge,
   wrapLines = false,
+  ignoreWhitespace = false,
   onDownloadLeft,
   onDownloadRight,
   onSwap
@@ -45,8 +52,8 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   const [currentChunkIndex, setCurrentChunkIndex] = useState<number>(-1);
 
   const { rows, chunks, totalChanges } = useMemo(() => {
-    return computeAlignedDiff(leftContent, rightContent);
-  }, [leftContent, rightContent]);
+    return computeAlignedDiff(leftContent, rightContent, ignoreWhitespace);
+  }, [leftContent, rightContent, ignoreWhitespace]);
 
   // Navigate to chunk
   const jumpToChunk = (index: number) => {

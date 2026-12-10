@@ -14,7 +14,13 @@ import {
   FileCode2,
   ArrowRightLeft,
   Square,
-  Globe
+  Globe,
+  Folder,
+  FolderOpen,
+  ChevronRight,
+  ChevronDown,
+  List,
+  FolderTree
 } from 'lucide-react';
 import {
   fetchVobTree,
@@ -35,6 +41,139 @@ import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
 interface VobCompareViewProps {
   sshConfig?: SSHConfig;
 }
+
+// Directory tree for the compare result list: when one side (e.g. "openssl"
+// vs "OPENSSL") touched a whole subtree the other side never did, the
+// difference list can be dozens of entries deep in one folder — flat lists
+// force scrolling past all of them to see anything else. A tree with
+// folders collapsed by default lets that whole subtree stay collapsed as
+// one line instead.
+interface CompareTreeNode {
+  name: string;
+  fullPath: string;
+  isFolder: boolean;
+  file?: VobCompareFile;
+  children: Record<string, CompareTreeNode>;
+}
+
+function buildCompareTree(files: VobCompareFile[]): CompareTreeNode {
+  const root: CompareTreeNode = { name: '', fullPath: '', isFolder: true, children: {} };
+  for (const f of files) {
+    const parts = f.filePath.replace(/^\/+/, '').split('/');
+    let current = root;
+    let accumulated = '';
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const isFile = i === parts.length - 1;
+      accumulated += (accumulated ? '/' : '') + part;
+      if (!current.children[part]) {
+        current.children[part] = { name: part, fullPath: accumulated, isFolder: !isFile, children: {} };
+      }
+      current = current.children[part];
+      if (isFile) current.file = f;
+    }
+  }
+  return root;
+}
+
+function sortedChildKeys(node: CompareTreeNode): string[] {
+  return Object.keys(node.children).sort((a, b) => {
+    const aFolder = node.children[a].isFolder;
+    const bFolder = node.children[b].isFolder;
+    if (aFolder !== bFolder) return aFolder ? -1 : 1;
+    return a.localeCompare(b);
+  });
+}
+
+const CompareTreeBadges: React.FC<{ file: VobCompareFile }> = ({ file: f }) => (
+  <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono">
+    <span
+      className={`px-1.5 py-0.2 rounded border ${
+        f.a.hasHistory ? 'bg-rose-900/30 border-rose-700/50 text-rose-300' : 'bg-slate-800 border-slate-700 text-slate-500'
+      }`}
+    >
+      A{f.a.hasHistory ? ` CR#${f.a.crid}` : ' (변경없음)'}
+    </span>
+    <span
+      className={`px-1.5 py-0.2 rounded border ${
+        f.b.hasHistory ? 'bg-emerald-900/30 border-emerald-700/50 text-emerald-300' : 'bg-slate-800 border-slate-700 text-slate-500'
+      }`}
+    >
+      B{f.b.hasHistory ? ` CR#${f.b.crid}` : ' (변경없음)'}
+    </span>
+  </div>
+);
+
+const CompareTreeNodeItem: React.FC<{
+  node: CompareTreeNode;
+  level: number;
+  openFolders: Set<string>;
+  toggleFolder: (path: string) => void;
+  onSelectFile: (f: VobCompareFile) => void;
+}> = ({ node, level, openFolders, toggleFolder, onSelectFile }) => {
+  if (node.isFolder) {
+    const isOpen = openFolders.has(node.fullPath);
+    const keys = sortedChildKeys(node);
+    // Folder-level file count (recursive) — lets the user judge "is this the
+    // big openssl subtree I wanted to skip" without opening it first.
+    let fileCount = 0;
+    const countFiles = (n: CompareTreeNode) => {
+      if (!n.isFolder) { fileCount++; return; }
+      for (const k of Object.keys(n.children)) countFiles(n.children[k]);
+    };
+    countFiles(node);
+
+    return (
+      <div className="select-none">
+        <div
+          onClick={() => toggleFolder(node.fullPath)}
+          style={{ paddingLeft: `${level * 16 + 6}px` }}
+          className="py-1.5 px-2 rounded-lg hover:bg-slate-800/60 cursor-pointer flex items-center gap-2 transition-colors text-xs"
+        >
+          <span className="text-slate-400">
+            {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          </span>
+          {isOpen ? (
+            <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          ) : (
+            <Folder className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
+          )}
+          <span className="font-mono font-semibold text-slate-200 text-[12px] truncate">{node.name}</span>
+          <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-400 font-mono">{fileCount}</span>
+        </div>
+        {isOpen && (
+          <div>
+            {keys.map(key => (
+              <CompareTreeNodeItem
+                key={node.children[key].fullPath}
+                node={node.children[key]}
+                level={level + 1}
+                openFolders={openFolders}
+                toggleFolder={toggleFolder}
+                onSelectFile={onSelectFile}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const f = node.file!;
+  return (
+    <button
+      onClick={() => onSelectFile(f)}
+      style={{ paddingLeft: `${level * 16 + 24}px` }}
+      className="w-full flex items-center justify-between gap-3 py-1.5 pr-2 rounded-lg hover:bg-slate-800/60 transition-colors text-left cursor-pointer"
+    >
+      <div className="flex items-center gap-1.5 min-w-0">
+        <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <span className="text-xs font-mono font-semibold text-slate-200 truncate">{node.name}</span>
+      </div>
+      <CompareTreeBadges file={f} />
+    </button>
+  );
+};
 
 // VOB-picker combobox: free-text search over every known VOB, with VOBs that
 // share `relatedToVob`'s baseVob (i.e. true siblings branched from the same
@@ -141,6 +280,20 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
   // "that side moved on, the other didn't" case, not a creation-time gap).
   const [hideOnlyAChanged, setHideOnlyAChanged] = useState(false);
   const [hideOnlyBChanged, setHideOnlyBChanged] = useState(false);
+  // Tree view defaults to every folder collapsed (not auto-expanded) — the
+  // whole point is letting a user skip a huge one-sided subtree (e.g.
+  // "openssl" vs "OPENSSL") without it dumping dozens of entries on screen
+  // the moment results arrive.
+  const [resultViewMode, setResultViewMode] = useState<'list' | 'tree'>('tree');
+  const [openFolders, setOpenFolders] = useState<Set<string>>(new Set());
+  const toggleFolder = (path: string) => {
+    setOpenFolders(prev => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
   const [selectedFile, setSelectedFile] = useState<VobCompareFile | null>(null);
   const [leftEncoding, setLeftEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
   const [rightEncoding, setRightEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
@@ -332,6 +485,9 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     return files.filter(f => f.fileName.toLowerCase().includes(q) || f.filePath.toLowerCase().includes(q));
   }, [result, fileQuery, hideOnlyAChanged, hideOnlyBChanged]);
 
+  const compareTree = useMemo(() => buildCompareTree(filteredFiles), [filteredFiles]);
+  const compareTreeRootKeys = useMemo(() => sortedChildKeys(compareTree), [compareTree]);
+
   const formatSubtitle = (side: { viewTag?: string | null; dateSubmitted?: string; hasHistory: boolean }) => {
     if (!side.hasHistory) return '변경 이력 없음 (BASE 상태 그대로)';
     const parts = [side.viewTag, side.dateSubmitted].filter(Boolean);
@@ -493,6 +649,28 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
               {hideOnlyAChanged && hideOnlyBChanged && (
                 <span className="text-slate-500 font-mono">→ 양쪽 모두 수정된 파일(충돌 후보)만 표시 중</span>
               )}
+              <div className="flex items-center p-0.5 bg-slate-950 rounded-lg border border-slate-800 ml-auto">
+                <button
+                  onClick={() => setResultViewMode('tree')}
+                  className={`p-1 px-2 rounded flex items-center gap-1 text-[10px] font-semibold transition-all ${
+                    resultViewMode === 'tree' ? 'bg-mantis-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  }`}
+                  title="디렉토리 트리 뷰 — 기본 접힘, 폴더를 클릭해 펼쳐보세요"
+                >
+                  <FolderTree className="w-3.5 h-3.5" />
+                  트리
+                </button>
+                <button
+                  onClick={() => setResultViewMode('list')}
+                  className={`p-1 px-2 rounded flex items-center gap-1 text-[10px] font-semibold transition-all ${
+                    resultViewMode === 'list' ? 'bg-mantis-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  }`}
+                  title="전체 파일 단순 목록 뷰"
+                >
+                  <List className="w-3.5 h-3.5" />
+                  목록
+                </button>
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {filteredFiles.length === 0 ? (
@@ -505,6 +683,17 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                     ? '선택한 조건에 맞는 파일이 없습니다.'
                     : '검색 결과가 없습니다.'}
                 </div>
+              ) : resultViewMode === 'tree' ? (
+                compareTreeRootKeys.map(key => (
+                  <CompareTreeNodeItem
+                    key={compareTree.children[key].fullPath}
+                    node={compareTree.children[key]}
+                    level={0}
+                    openFolders={openFolders}
+                    toggleFolder={toggleFolder}
+                    onSelectFile={handleSelectFile}
+                  />
+                ))
               ) : (
                 filteredFiles.map((f, idx) => (
                   <button
@@ -519,26 +708,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                       </div>
                       <div className="text-[10px] text-slate-500 font-mono truncate">{f.filePath}</div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono">
-                      <span
-                        className={`px-1.5 py-0.2 rounded border ${
-                          f.a.hasHistory
-                            ? 'bg-rose-900/30 border-rose-700/50 text-rose-300'
-                            : 'bg-slate-800 border-slate-700 text-slate-500'
-                        }`}
-                      >
-                        A{f.a.hasHistory ? ` CR#${f.a.crid}` : ' (변경없음)'}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.2 rounded border ${
-                          f.b.hasHistory
-                            ? 'bg-emerald-900/30 border-emerald-700/50 text-emerald-300'
-                            : 'bg-slate-800 border-slate-700 text-slate-500'
-                        }`}
-                      >
-                        B{f.b.hasHistory ? ` CR#${f.b.crid}` : ' (변경없음)'}
-                      </span>
-                    </div>
+                    <CompareTreeBadges file={f} />
                   </button>
                 ))
               )}
@@ -622,6 +792,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                   rightSubtitle={formatSubtitle(selectedFile.b)}
                   leftCrid={selectedFile.a.crid}
                   rightCrid={selectedFile.b.crid}
+                  ignoreWhitespace
                 />
               </div>
             </div>
