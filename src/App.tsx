@@ -33,6 +33,7 @@ import { Dashboard } from './components/Dashboard';
 import { VobHistoryView } from './components/VobHistoryView';
 import { VobLineageTreeView } from './components/VobLineageTreeView';
 import { ViewHistoryView } from './components/ViewHistoryView';
+import { VobCompareView } from './components/VobCompareView';
 import { AIAgentModal } from './components/AIAgentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Loader2, RefreshCw, AlertCircle, Bookmark } from 'lucide-react';
@@ -440,6 +441,11 @@ export function App() {
                 }}
                 sshConfig={settings.ssh}
               />
+            )}
+
+            {/* VOB COMPARE TAB: diff two VOBs branched from the same BASE down to the files that actually differ */}
+            {activeTab === 'vobCompare' && (
+              <VobCompareView sshConfig={settings.ssh} />
             )}
           </>
         )}

@@ -38,22 +38,8 @@ import { SideBySideDiffViewer } from './SideBySideDiffViewer';
 import { MultiVersionDiffViewer } from './MultiVersionDiffViewer';
 import { copyToClipboard } from '../utils/clipboard';
 import { isDirectoryElement, isBinaryFile, isForcedTextFile } from '../utils/fileUtils';
+import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
 
-function decodeBase64WithEncoding(base64Str?: string, fallbackStr?: string, encoding: string = 'euc-kr'): string {
-  if (!base64Str) return fallbackStr || '';
-  try {
-    const binary = atob(base64Str);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const decoder = new TextDecoder(encoding);
-    return decoder.decode(bytes);
-  } catch (err) {
-    console.warn(`[TextDecoder Error (${encoding})]`, err);
-    return fallbackStr || '';
-  }
-}
 
 function getFileIcon(fileName: string) {
   if (isBinaryFile(fileName)) {
@@ -198,7 +184,10 @@ export const FileVersionChainPanel: React.FC<{
   const formatVersionSubtitle = (item: FileVersionChainItem | undefined) => {
     if (!item) return undefined;
     const date = item.dateSubmitted || item.lastUpdated;
-    const parts = [item.reporter, date].filter(Boolean);
+    // viewTag (the ClearCase workspace actually stamped on this checkin
+    // line, e.g. "hyungduk_view") rather than reporter — reporter is who
+    // filed the Mantis CR, not necessarily who ran this exact checkin.
+    const parts = [item.viewTag, date].filter(Boolean);
     return parts.length ? parts.join(' · ') : undefined;
   };
 
@@ -218,7 +207,7 @@ export const FileVersionChainPanel: React.FC<{
   useEffect(() => {
     let cancelled = false;
     setLoadingChain(true);
-    fetchFileVersionChain(filePath)
+    fetchFileVersionChain(filePath, checkinLog, sshConfig)
       .then(res => {
         if (!cancelled && res.ok && res.chain) {
           setChain(res.chain);
@@ -256,6 +245,22 @@ export const FileVersionChainPanel: React.FC<{
             if (r.content || r.base64) hasAny = true;
           }
           setContents(next);
+          // Auto-pick each version's encoding from its own bytes rather than
+          // leaving every column on the single global default — a file that
+          // moved from EUC-KR to UTF-8 partway through its history (or vice
+          // versa) needs a per-version answer, not one encoding for the
+          // whole chain. Only fills in versions the user hasn't already
+          // overridden via the per-column dropdown, so a manual choice made
+          // before this chain reloads (e.g. re-opening the same file) survives.
+          setColumnEncodings(prev => {
+            const merged = { ...prev };
+            for (const r of res.results || []) {
+              if (merged[r.version] === undefined) {
+                merged[r.version] = detectEncoding(r.base64);
+              }
+            }
+            return merged;
+          });
           if (hasAny && onVersionLoaded) {
             onVersionLoaded();
           }
@@ -307,6 +312,30 @@ export const FileVersionChainPanel: React.FC<{
   const handleSwap = () => {
     setLeftVersion(currentRight);
     setRightVersion(currentLeft);
+  };
+
+  // Per-pane encoding badge for the 2-Way view: shows the auto-detected (or
+  // manually overridden) encoding for THIS SPECIFIC version, since the two
+  // panes can legitimately be on different encodings (a file that switched
+  // from EUC-KR to UTF-8 partway through its history). Doubles as a
+  // dropdown so a wrong auto-detection — rare, but possible for short or
+  // ambiguous byte sequences — can be corrected per-pane without touching
+  // the other side.
+  const renderEncodingBadge = (version: number, colorClass: string) => {
+    const enc = columnEncodings[version] || globalEncoding;
+    return (
+      <select
+        value={enc}
+        onChange={e => setColumnEncodings(prev => ({ ...prev, [version]: e.target.value }))}
+        className={`text-[9px] font-mono px-1 py-0.2 rounded border bg-transparent outline-none cursor-pointer shrink-0 ${colorClass}`}
+        title={`v${version} 인코딩 (자동 판별됨 — 깨져 보이면 직접 변경하세요)`}
+      >
+        <option value="euc-kr" className="bg-slate-900 text-slate-200">EUC-KR</option>
+        <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
+        <option value="windows-949" className="bg-slate-900 text-slate-200">CP949</option>
+        <option value="iso-8859-1" className="bg-slate-900 text-slate-200">Latin-1</option>
+      </select>
+    );
   };
 
   // Render navigation toolbar (Step timeline & Dropdown)
@@ -515,6 +544,8 @@ export const FileVersionChainPanel: React.FC<{
               rightSubtitle={formatVersionSubtitle(rightItem)}
               leftCrid={leftItem?.crid}
               rightCrid={rightItem?.crid}
+              leftEncodingBadge={renderEncodingBadge(currentLeft, 'border-rose-700/50 text-rose-300')}
+              rightEncodingBadge={renderEncodingBadge(currentRight, 'border-emerald-700/50 text-emerald-300')}
               wrapLines={wrapLines}
               onDownloadLeft={() => downloadTextFile(`${fileName}.v${currentLeft}`, leftDecoded)}
               onDownloadRight={() => downloadTextFile(`${fileName}.v${currentRight}`, rightDecoded)}
@@ -693,8 +724,12 @@ export const FileVersionChainPanel: React.FC<{
                       rightContent={rightDecoded}
                       leftTitle={`@@/main/${currentLeft}`}
                       rightTitle={`@@/main/${currentRight}`}
+                      leftSubtitle={formatVersionSubtitle(leftItem)}
+                      rightSubtitle={formatVersionSubtitle(rightItem)}
                       leftCrid={leftItem?.crid}
                       rightCrid={rightItem?.crid}
+                      leftEncodingBadge={renderEncodingBadge(currentLeft, 'border-rose-700/50 text-rose-300')}
+                      rightEncodingBadge={renderEncodingBadge(currentRight, 'border-emerald-700/50 text-emerald-300')}
                       wrapLines={wrapLines}
                       onDownloadLeft={() => downloadTextFile(`${fileName}.v${currentLeft}`, leftDecoded)}
                       onDownloadRight={() => downloadTextFile(`${fileName}.v${currentRight}`, rightDecoded)}

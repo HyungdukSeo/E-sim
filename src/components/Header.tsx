@@ -12,7 +12,8 @@ import {
   AlertCircle,
   GitBranch,
   Network,
-  Eye
+  Eye,
+  GitCompareArrows
 } from 'lucide-react';
 import { SyncMeta, ActiveTab } from '../types/cr';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -161,6 +162,19 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <Eye className="w-3.5 h-3.5" />
             View 변경 이력
+          </button>
+
+          <button
+            onClick={() => setActiveTab('vobCompare')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+              activeTab === 'vobCompare'
+                ? 'bg-mantis-500 text-slate-950 shadow-md shadow-mantis-500/30'
+                : 'text-slate-300 hover:text-main hover:bg-slate-800/60'
+            }`}
+            title="같은 BASE에서 분기된 두 VOB의 최종 파일 상태를 비교해, 머지가 누락된 파일을 찾습니다"
+          >
+            <GitCompareArrows className="w-3.5 h-3.5" />
+            VOB 비교
           </button>
 
           <button

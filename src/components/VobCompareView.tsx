@@ -1,0 +1,663 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  GitCompareArrows,
+  Search,
+  Loader2,
+  AlertCircle,
+  RefreshCw,
+  X,
+  User,
+  Clock,
+  Tag,
+  History,
+  FileCode2,
+  ArrowRightLeft,
+  Square,
+  Globe
+} from 'lucide-react';
+import {
+  fetchVobTree,
+  fetchVobList,
+  fetchVobHistory,
+  collectVobUncachedCRs,
+  startVobCompare,
+  fetchVobCompareProgress,
+  VobListItem,
+  VobTreeFlatNode,
+  VobCompareFile
+} from '../services/api';
+import { SideBySideDiffViewer } from './SideBySideDiffViewer';
+import { FileVersionChainPanel } from './VobHistoryView';
+import { SSHConfig } from '../types/cr';
+import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
+
+interface VobCompareViewProps {
+  sshConfig?: SSHConfig;
+}
+
+// VOB-picker combobox: free-text search over every known VOB, with VOBs that
+// share `relatedToVob`'s baseVob (i.e. true siblings branched from the same
+// BASE) surfaced first and badged — the scenario this whole tab exists for —
+// while still letting the user pick any arbitrary VOB if they want to.
+const VobPicker: React.FC<{
+  label: string;
+  vobs: VobListItem[];
+  siblingVobs: Set<string>;
+  value: string;
+  onChange: (vob: string) => void;
+}> = ({ label, vobs, siblingVobs, value, onChange }) => {
+  const [query, setQuery] = useState('');
+  const [isFocused, setIsFocused] = useState(false);
+
+  const results = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const base = q ? vobs.filter(v => v.vob.toLowerCase().includes(q)) : vobs;
+    // Siblings-of-the-other-side first, then alphabetical within each group.
+    return [...base].sort((a, b) => {
+      const aSib = siblingVobs.has(a.vob) ? 0 : 1;
+      const bSib = siblingVobs.has(b.vob) ? 0 : 1;
+      if (aSib !== bSib) return aSib - bSib;
+      return a.vob.localeCompare(b.vob);
+    }).slice(0, 30);
+  }, [vobs, query, siblingVobs]);
+
+  return (
+    <div className="relative">
+      <label className="text-[11px] font-semibold text-slate-400 mb-1 block">{label}</label>
+      <div className="relative">
+        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+        <input
+          type="text"
+          value={isFocused ? query : value}
+          onChange={e => setQuery(e.target.value)}
+          onFocus={() => {
+            setIsFocused(true);
+            setQuery('');
+          }}
+          onBlur={() => setTimeout(() => setIsFocused(false), 150)}
+          placeholder="VOB 이름 검색..."
+          className="w-full pl-8 pr-3 py-2 bg-slate-950 text-slate-200 rounded-xl border border-slate-800 text-xs font-mono outline-none focus:border-mantis-500/50"
+        />
+      </div>
+      {isFocused && (
+        <div className="absolute left-0 right-0 top-full mt-1 bg-slate-900 border-2 border-mantis-500/40 rounded-xl shadow-2xl max-h-72 overflow-y-auto z-[60] divide-y divide-slate-800/80">
+          {results.length === 0 ? (
+            <div className="p-3 text-xs text-slate-500 text-center">일치하는 VOB가 없습니다.</div>
+          ) : (
+            results.map(v => (
+              <button
+                key={v.vob}
+                onMouseDown={() => {
+                  onChange(v.vob);
+                  setQuery(v.vob);
+                  setIsFocused(false);
+                }}
+                className="w-full text-left px-3 py-2 hover:bg-slate-800/70 flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span className="text-xs font-mono text-slate-200 truncate">{v.vob}</span>
+                {siblingVobs.has(v.vob) && (
+                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-mantis-500/20 text-mantis-300 border border-mantis-500/30 font-mono shrink-0">
+                    계통 관련
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => {
+  const [vobs, setVobs] = useState<VobListItem[]>([]);
+  const [treeNodes, setTreeNodes] = useState<VobTreeFlatNode[]>([]);
+  const [loadingVobs, setLoadingVobs] = useState(true);
+
+  const [vobA, setVobA] = useState('');
+  const [vobB, setVobB] = useState('');
+
+  const [comparing, setComparing] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const [compareProgress, setCompareProgress] = useState<{ done: number; total: number } | null>(null);
+  const [result, setResult] = useState<{
+    totalCompared: number;
+    differentCount: number;
+    files: VobCompareFile[];
+    filesSkipped: Array<{ filePath: string; error: string }>;
+  } | null>(null);
+
+  const [refreshingVob, setRefreshingVob] = useState<string | null>(null);
+  const [refreshMessage, setRefreshMessage] = useState<string | null>(null);
+
+  const [fileQuery, setFileQuery] = useState('');
+  // "Hide files only A changed" / "...only B changed" — a file with
+  // hasHistory=true on just one side was never touched on the other, so
+  // hiding both at once narrows the list down to files BOTH sides changed
+  // (and still differ on) — i.e. merge-conflict candidates, not "difference
+  // at the VOB's creation point" (at branch time the two sides were
+  // identical by definition; files only one side touched are exactly the
+  // "that side moved on, the other didn't" case, not a creation-time gap).
+  const [hideOnlyAChanged, setHideOnlyAChanged] = useState(false);
+  const [hideOnlyBChanged, setHideOnlyBChanged] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<VobCompareFile | null>(null);
+  const [leftEncoding, setLeftEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
+  const [rightEncoding, setRightEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
+  const [historySide, setHistorySide] = useState<{ side: 'a' | 'b'; filePath: string; checkinLog?: string } | null>(null);
+
+  const handleSelectFile = (f: VobCompareFile) => {
+    setSelectedFile(f);
+    setLeftEncoding(detectEncoding(f.a.base64));
+    setRightEncoding(detectEncoding(f.b.base64));
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([fetchVobList(), fetchVobTree()])
+      .then(([listRes, treeRes]) => {
+        if (cancelled) return;
+        if (listRes.ok) setVobs(listRes.vobs);
+        if (treeRes.ok) setTreeNodes(treeRes.nodes || []);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingVobs(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // baseVob lookup so siblings can be found in either direction: if the user
+  // picks A first, B's picker should surface A's OTHER children; if A itself
+  // has no children but shares a baseVob with something else, that baseVob's
+  // other children count too.
+  const baseVobOf = useMemo(() => {
+    const m = new Map<string, string | null>();
+    for (const n of treeNodes) m.set(n.vob, n.baseVob);
+    return m;
+  }, [treeNodes]);
+
+  const childrenOf = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const n of treeNodes) {
+      if (!n.baseVob) continue;
+      if (!m.has(n.baseVob)) m.set(n.baseVob, []);
+      m.get(n.baseVob)!.push(n.vob);
+    }
+    return m;
+  }, [treeNodes]);
+
+  // "직계 관계 전부": siblings (same base), the chain of ancestors up to the
+  // root BASE, and every descendant down from this VOB — covers both the
+  // "B and C both split off A" scenario this tab started for, and "C split
+  // off B" (parent/child), since either one is a valid pair to diff: a
+  // parent-child compare shows "everything C added/changed since it branched
+  // off B", which is just as real a comparison as two siblings' divergence.
+  const relatedVobsOf = (vob: string): Set<string> => {
+    if (!vob) return new Set();
+    const related = new Set<string>();
+
+    // Ancestors (parent, grandparent, ... up to the root) + each ancestor's
+    // other children (siblings at every level, not just the immediate one).
+    let current: string | null = vob;
+    const guard = new Set<string>(); // cycle guard, tree shouldn't have one but data is heuristic
+    while (current && !guard.has(current)) {
+      guard.add(current);
+      const base = baseVobOf.get(current);
+      if (!base) break;
+      related.add(base);
+      for (const child of childrenOf.get(base) || []) {
+        if (child !== vob) related.add(child);
+      }
+      current = base;
+    }
+
+    // Descendants (children, grandchildren, ...) — BFS down the tree.
+    const queue = [vob];
+    const visited = new Set<string>([vob]);
+    while (queue.length) {
+      const node = queue.shift()!;
+      for (const child of childrenOf.get(node) || []) {
+        if (visited.has(child)) continue;
+        visited.add(child);
+        related.add(child);
+        queue.push(child);
+      }
+    }
+
+    return related;
+  };
+
+  const siblingsForA = useMemo(() => relatedVobsOf(vobB), [vobB, treeNodes]);
+  const siblingsForB = useMemo(() => relatedVobsOf(vobA), [vobA, treeNodes]);
+
+  // Compare can run long (one SSH round-trip per file on each side), so the
+  // server runs it as a background job (startVobCompare) that this polls
+  // for progress — stopping just means the client walks away from that
+  // polling loop; the server's own in-flight SSH fetches finish on their own
+  // (there's no server-side cancellation protocol for this job), but
+  // leaving them running costs nothing once nobody's polling for the result.
+  const pollStopRef = useRef(false);
+
+  // Without this, navigating away mid-comparison (switching tabs) leaves the
+  // while-loop in handleCompare running forever in the background — nothing
+  // else ever flips pollStopRef to true for it, since handleStopCompare is
+  // only reachable through this component's own still-mounted UI. The loop
+  // itself doesn't crash (React silently drops the resulting setState calls
+  // on an unmounted component), but it keeps firing an HTTP poll every
+  // second against a job nobody is watching anymore.
+  useEffect(() => {
+    return () => {
+      pollStopRef.current = true;
+    };
+  }, []);
+
+  const handleCompare = async () => {
+    if (!vobA || !vobB || vobA === vobB) return;
+    pollStopRef.current = false;
+    setComparing(true);
+    setCompareError(null);
+    setCompareProgress(null);
+    setResult(null);
+    try {
+      const start = await startVobCompare(vobA, vobB, sshConfig);
+      if (!start.ok) {
+        setCompareError('비교 요청이 실패했습니다.');
+        return;
+      }
+      const { requestId } = start;
+      // Poll until finished or the user stops it. 1s is frequent enough to
+      // feel live without hammering the server for a job that can easily
+      // take tens of seconds to minutes (one SSH round-trip per file).
+      while (!pollStopRef.current) {
+        const progress = await fetchVobCompareProgress(requestId);
+        if (!progress.ok) {
+          setCompareError('진행 상태를 가져오지 못했습니다.');
+          break;
+        }
+        setCompareProgress({ done: progress.done, total: progress.total });
+        setResult({
+          totalCompared: progress.total,
+          differentCount: progress.files.length,
+          files: progress.files,
+          filesSkipped: progress.filesSkipped
+        });
+        if (progress.finished) {
+          if (progress.error) setCompareError(progress.error);
+          break;
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    } catch (err: any) {
+      setCompareError(err.response?.data?.error || err.message || '서버 오류');
+    } finally {
+      setComparing(false);
+    }
+  };
+
+  const handleStopCompare = () => {
+    pollStopRef.current = true;
+  };
+
+  const handleRefreshVob = async (vob: string) => {
+    if (!vob || refreshingVob) return;
+    setRefreshingVob(vob);
+    setRefreshMessage(null);
+    try {
+      const history = await fetchVobHistory(vob);
+      const targets = Array.from(new Set([...(history.uncachedCrids || []), ...(history.partiallyCachedCrids || [])]));
+      if (targets.length === 0) {
+        setRefreshMessage(`${vob}: 이미 모든 CR이 수집되어 있습니다.`);
+        return;
+      }
+      await collectVobUncachedCRs(vob, targets);
+      setRefreshMessage(`${vob}: ${targets.length}건 CR 우선 수집을 요청했습니다. 잠시 후 "비교 실행"을 다시 눌러주세요.`);
+    } catch (err: any) {
+      setRefreshMessage(`${vob} 갱신 요청 실패: ${err.message || '알 수 없는 오류'}`);
+    } finally {
+      setRefreshingVob(null);
+    }
+  };
+
+  const filteredFiles = useMemo(() => {
+    if (!result) return [];
+    let files = result.files;
+    // "Only A changed" = A has history, B doesn't (and vice versa) — a file
+    // both sides touched (hasHistory true on both) is never "only" either
+    // side's change, so it survives both checkboxes regardless of which are
+    // checked; checking both narrows the list to exactly that subset.
+    if (hideOnlyAChanged) files = files.filter(f => !(f.a.hasHistory && !f.b.hasHistory));
+    if (hideOnlyBChanged) files = files.filter(f => !(f.b.hasHistory && !f.a.hasHistory));
+    const q = fileQuery.trim().toLowerCase();
+    if (!q) return files;
+    return files.filter(f => f.fileName.toLowerCase().includes(q) || f.filePath.toLowerCase().includes(q));
+  }, [result, fileQuery, hideOnlyAChanged, hideOnlyBChanged]);
+
+  const formatSubtitle = (side: { viewTag?: string | null; dateSubmitted?: string; hasHistory: boolean }) => {
+    if (!side.hasHistory) return '변경 이력 없음 (BASE 상태 그대로)';
+    const parts = [side.viewTag, side.dateSubmitted].filter(Boolean);
+    return parts.length ? parts.join(' · ') : undefined;
+  };
+
+  return (
+    <div className="flex flex-col gap-4 h-[calc(100vh-180px)]">
+      {/* Picker + action bar */}
+      <div className="relative z-50 glass-panel rounded-2xl border border-slate-800 p-4 shrink-0 space-y-3">
+        <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
+          <GitCompareArrows className="w-4 h-4 text-mantis-400" />
+          <span>VOB 비교</span>
+          <span className="text-[11px] font-normal text-slate-500">
+            같은 BASE에서 분기된 두 VOB의 최종 파일 상태를 비교해 머지 누락을 찾습니다
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] gap-3 items-end">
+          <div className="space-y-1.5">
+            <VobPicker label="VOB A" vobs={vobs} siblingVobs={siblingsForA} value={vobA} onChange={setVobA} />
+            <button
+              onClick={() => handleRefreshVob(vobA)}
+              disabled={!vobA || refreshingVob === vobA}
+              className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingVob === vobA ? 'animate-spin text-mantis-400' : ''}`} />
+              최신으로 갱신
+            </button>
+          </div>
+
+          <div className="hidden md:flex items-center justify-center pb-6">
+            <ArrowRightLeft className="w-4 h-4 text-slate-600" />
+          </div>
+
+          <div className="space-y-1.5">
+            <VobPicker label="VOB B" vobs={vobs} siblingVobs={siblingsForB} value={vobB} onChange={setVobB} />
+            <button
+              onClick={() => handleRefreshVob(vobB)}
+              disabled={!vobB || refreshingVob === vobB}
+              className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingVob === vobB ? 'animate-spin text-mantis-400' : ''}`} />
+              최신으로 갱신
+            </button>
+          </div>
+        </div>
+
+        {refreshMessage && (
+          <div className="text-[11px] text-amber-300 bg-amber-950/30 border border-amber-800/40 rounded-lg px-3 py-1.5">
+            {refreshMessage}
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={handleCompare}
+            disabled={!vobA || !vobB || vobA === vobB || comparing || loadingVobs}
+            className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-mantis-500 hover:bg-mantis-400 text-slate-950 font-bold text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            {comparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompareArrows className="w-4 h-4" />}
+            {comparing
+              ? compareProgress && compareProgress.total > 0
+                ? `비교 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
+                : '비교 중... (대상 파일 목록 준비 중)'
+              : '비교 실행'}
+          </button>
+          <button
+            onClick={handleStopCompare}
+            disabled={!comparing}
+            title="비교 중지 (서버에 이미 전달된 일부 조회는 계속 진행될 수 있습니다)"
+            className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Square className="w-3.5 h-3.5 fill-current" />
+            중지
+          </button>
+        </div>
+        {vobA && vobA === vobB && <p className="text-[11px] text-rose-400">서로 다른 VOB를 선택하세요.</p>}
+      </div>
+
+      {/* Results */}
+      <div className="relative z-0 glass-panel rounded-2xl border border-slate-800 flex-1 min-h-0 flex flex-col overflow-hidden">
+        {!result && !comparing && !compareError ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-slate-500 p-8 text-center">
+            <GitCompareArrows className="w-10 h-10 text-slate-700" />
+            <p className="text-sm">VOB A/B를 선택하고 "비교 실행"을 눌러주세요.</p>
+            <p className="text-xs max-w-md">
+              각 VOB의 CR 이력에 등장한 모든 파일을 대상으로, 두 VOB에서 내용이 다른 파일만 보여줍니다.
+              BASE 이후로 한쪽에서만 변경된 파일, 양쪽 모두 변경됐지만 내용이 다른 파일이 여기 나타납니다.
+            </p>
+          </div>
+        ) : !result && comparing ? (
+          // No files found as "different" yet — still show the live
+          // done/total count rather than a bare spinner, so a long-running
+          // comparison never looks frozen even before the first result lands.
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-400">
+            <Loader2 className="w-8 h-8 animate-spin text-mantis-400" />
+            <span className="text-sm">
+              {compareProgress && compareProgress.total > 0
+                ? `ClearCase에서 조회하는 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
+                : '비교 대상 파일 목록을 준비하는 중입니다...'}
+            </span>
+          </div>
+        ) : !result && compareError ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-rose-300 p-8 text-center">
+            <AlertCircle className="w-8 h-8" />
+            <span className="text-sm">{compareError}</span>
+          </div>
+        ) : (
+          <>
+            <div className="p-3.5 border-b border-slate-800 flex items-center gap-3 shrink-0">
+              <span className="text-xs font-bold text-slate-100">
+                {vobA} <ArrowRightLeft className="w-3 h-3 inline mx-1 text-slate-500" /> {vobB}
+              </span>
+              {comparing && (
+                <span className="flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  진행 중 {result!.totalCompared > 0 ? `${result!.totalCompared.toLocaleString()}건 중` : ''}
+                </span>
+              )}
+              <span className="text-[11px] font-mono text-slate-500">
+                비교 대상 {result!.totalCompared.toLocaleString()}개 중 상이 {result!.differentCount.toLocaleString()}개
+              </span>
+              {result!.filesSkipped.length > 0 && (
+                <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono">
+                  {result!.filesSkipped.length}개 조회 실패
+                </span>
+              )}
+              <div className="relative ml-auto w-56">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={fileQuery}
+                  onChange={e => setFileQuery(e.target.value)}
+                  placeholder="파일명 검색..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-xs font-mono outline-none focus:border-mantis-500/50"
+                />
+              </div>
+            </div>
+            <div className="px-3.5 py-2 border-b border-slate-800 shrink-0 flex items-center gap-4 text-[11px]">
+              <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={hideOnlyAChanged}
+                  onChange={e => setHideOnlyAChanged(e.target.checked)}
+                  className="accent-rose-500 cursor-pointer"
+                />
+                A에서만 수정된 내역 숨기기
+              </label>
+              <label className="flex items-center gap-1.5 text-emerald-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={hideOnlyBChanged}
+                  onChange={e => setHideOnlyBChanged(e.target.checked)}
+                  className="accent-emerald-500 cursor-pointer"
+                />
+                B에서만 수정된 내역 숨기기
+              </label>
+              {hideOnlyAChanged && hideOnlyBChanged && (
+                <span className="text-slate-500 font-mono">→ 양쪽 모두 수정된 파일(충돌 후보)만 표시 중</span>
+              )}
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {filteredFiles.length === 0 ? (
+                <div className="p-8 text-center text-slate-500 text-xs">
+                  {result!.differentCount === 0
+                    ? comparing
+                      ? '아직까지는 다른 파일이 발견되지 않았습니다. 계속 조회 중입니다...'
+                      : '두 VOB 사이에 내용이 다른 파일이 없습니다. 머지가 정상적으로 반영된 것으로 보입니다.'
+                    : hideOnlyAChanged || hideOnlyBChanged
+                    ? '선택한 조건에 맞는 파일이 없습니다.'
+                    : '검색 결과가 없습니다.'}
+                </div>
+              ) : (
+                filteredFiles.map((f, idx) => (
+                  <button
+                    key={`${f.filePath}-${idx}`}
+                    onClick={() => handleSelectFile(f)}
+                    className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-slate-800 hover:bg-slate-800/60 hover:border-slate-700 transition-all text-left cursor-pointer"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="text-xs font-mono font-semibold text-slate-200 truncate">{f.fileName}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-mono truncate">{f.filePath}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono">
+                      <span
+                        className={`px-1.5 py-0.2 rounded border ${
+                          f.a.hasHistory
+                            ? 'bg-rose-900/30 border-rose-700/50 text-rose-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        A{f.a.hasHistory ? ` CR#${f.a.crid}` : ' (변경없음)'}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded border ${
+                          f.b.hasHistory
+                            ? 'bg-emerald-900/30 border-emerald-700/50 text-emerald-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        B{f.b.hasHistory ? ` CR#${f.b.crid}` : ' (변경없음)'}
+                      </span>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Diff modal for the selected file */}
+      {selectedFile &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+            onClick={() => setSelectedFile(null)}
+          >
+            <div
+              className="w-full max-w-7xl h-[90vh] rounded-2xl bg-slate-950 border border-slate-700/80 shadow-2xl flex flex-col overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="p-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Tag className="w-4 h-4 text-mantis-400 shrink-0" />
+                  <span className="text-xs font-mono text-slate-200 truncate">{selectedFile.filePath}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1 bg-rose-950/30 border border-rose-800/40 rounded-lg px-1.5 py-1">
+                    <Globe className="w-3 h-3 text-rose-400 shrink-0" />
+                    <select
+                      value={leftEncoding}
+                      onChange={e => setLeftEncoding(e.target.value as 'euc-kr' | 'utf-8')}
+                      className="bg-transparent text-rose-200 outline-none cursor-pointer text-[10px] font-mono"
+                      title="A(좌측) 인코딩 — 자동 판별됨, 깨져 보이면 직접 변경하세요"
+                    >
+                      <option value="euc-kr" className="bg-slate-900 text-slate-200">EUC-KR</option>
+                      <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1 bg-emerald-950/30 border border-emerald-800/40 rounded-lg px-1.5 py-1">
+                    <Globe className="w-3 h-3 text-emerald-400 shrink-0" />
+                    <select
+                      value={rightEncoding}
+                      onChange={e => setRightEncoding(e.target.value as 'euc-kr' | 'utf-8')}
+                      className="bg-transparent text-emerald-200 outline-none cursor-pointer text-[10px] font-mono"
+                      title="B(우측) 인코딩 — 자동 판별됨, 깨져 보이면 직접 변경하세요"
+                    >
+                      <option value="euc-kr" className="bg-slate-900 text-slate-200">EUC-KR</option>
+                      <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
+                    </select>
+                  </div>
+                  {selectedFile.a.hasHistory && (
+                    <button
+                      onClick={() => setHistorySide({ side: 'a', filePath: selectedFile.filePath, checkinLog: selectedFile.a.checkinLog })}
+                      className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-rose-900/30 hover:bg-rose-900/50 text-rose-300 border border-rose-700/50 cursor-pointer"
+                    >
+                      <History className="w-3 h-3" />A 버전 이력
+                    </button>
+                  )}
+                  {selectedFile.b.hasHistory && (
+                    <button
+                      onClick={() => setHistorySide({ side: 'b', filePath: selectedFile.filePath, checkinLog: selectedFile.b.checkinLog })}
+                      className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-emerald-900/30 hover:bg-emerald-900/50 text-emerald-300 border border-emerald-700/50 cursor-pointer"
+                    >
+                      <History className="w-3 h-3" />B 버전 이력
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setSelectedFile(null)}
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 min-h-0 p-2">
+                <SideBySideDiffViewer
+                  leftContent={decodeBase64WithEncoding(selectedFile.a.base64, selectedFile.a.content, leftEncoding)}
+                  rightContent={decodeBase64WithEncoding(selectedFile.b.base64, selectedFile.b.content, rightEncoding)}
+                  leftTitle={vobA}
+                  rightTitle={vobB}
+                  leftSubtitle={formatSubtitle(selectedFile.a)}
+                  rightSubtitle={formatSubtitle(selectedFile.b)}
+                  leftCrid={selectedFile.a.crid}
+                  rightCrid={selectedFile.b.crid}
+                />
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Per-side version history sub-modal */}
+      {historySide &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+            onClick={() => setHistorySide(null)}
+          >
+            <div
+              className="w-full max-w-6xl h-[85vh] rounded-2xl bg-slate-950 border border-slate-700/80 shadow-2xl flex flex-col overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="p-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+                <span className="text-xs font-mono text-slate-200 truncate">
+                  {historySide.side === 'a' ? vobA : vobB} — {historySide.filePath}
+                </span>
+                <button
+                  onClick={() => setHistorySide(null)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0 p-2">
+                <FileVersionChainPanel filePath={historySide.filePath} checkinLog={historySide.checkinLog} sshConfig={sshConfig} />
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+};

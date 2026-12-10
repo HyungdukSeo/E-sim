@@ -3,7 +3,7 @@ import { Download, GitCommit, Folder, ChevronLeft, ChevronRight } from 'lucide-r
 import { computeMultiVersionAlignedDiff, DiffLine } from '../utils/diffAligner';
 
 interface MultiVersionDiffViewerProps {
-  versions: Array<{ version: number; crid: string | null; reporter?: string | null; dateSubmitted?: string | null; lastUpdated?: string | null }>;
+  versions: Array<{ version: number; crid: string | null; viewTag?: string | null; dateSubmitted?: string | null; lastUpdated?: string | null }>;
   fileName: string;
   getDecodedContent: (version: number) => string;
   wrapLines?: boolean;
@@ -113,9 +113,9 @@ export const MultiVersionDiffViewer: React.FC<MultiVersionDiffViewerProps> = ({
                         폴더
                       </span>
                     )}
-                    {(verItem.reporter || verItem.dateSubmitted || verItem.lastUpdated) && (
+                    {(verItem.viewTag || verItem.dateSubmitted || verItem.lastUpdated) && (
                       <span className="text-[9px] text-slate-500 font-mono truncate">
-                        {[verItem.reporter, verItem.dateSubmitted || verItem.lastUpdated].filter(Boolean).join(' · ')}
+                        {[verItem.viewTag, verItem.dateSubmitted || verItem.lastUpdated].filter(Boolean).join(' · ')}
                       </span>
                     )}
                   </div>

@@ -11,7 +11,7 @@ import { syncMantisData, getLocalDatabase, reloadDatabase, importDatabase, fetch
 import { processAiQuery, analyzeSingleCRDiff, compareMultipleCRDiffs, generateCRKnowledge, saveCRKnowledge, batchGenerateKnowledge } from './ai.js';
 import { testSSHConnection, fetchFileDiffSSH, fetchFileVersionHistorySSH, fetchFileVersionsSSH } from './ssh.js';
 import { getClaudeModels, getAntigravityModels, getCodexModels, getOmniRouteModels, getAIProvidersStatus, checkOmniRouteStatus, findCommandPath } from './cli-models.js';
-import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
+import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, compareVobs, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
 import { sshPool } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
@@ -987,16 +987,95 @@ app.get('/api/diff-cache/views/:view/vobs', (req, res) => {
   }
 });
 
+// Compare two VOBs branched from the same (or any) BASE: fetches each side's
+// live current content (over SSH) for every file either side's CR history
+// ever touched, and returns only the files that actually differ. One SSH
+// round-trip per side per file means this can run long for a VOB pair with
+// hundreds of touched files, so this is a fire-and-poll pair of routes
+// rather than one blocking request: POST kicks the comparison off in the
+// background and returns immediately with a requestId; GET .../progress
+// reports how far it's gotten (done/total) plus every differing file found
+// SO FAR, so the UI can render results incrementally instead of staring at
+// a spinner with zero feedback until the entire comparison finishes.
+// vobCompareJobs entries are deleted lazily (see the route below) rather
+// than on a timer — this is a low-traffic, single-operator-at-a-time tool,
+// so an unbounded-but-small Map of recent jobs is not a real memory concern.
+const vobCompareJobs = new Map(); // requestId -> { done, total, files: [], filesSkipped: [], finished, error }
+
+app.post('/api/diff-cache/vobs/compare', async (req, res) => {
+  try {
+    const { vobA, vobB, sshConfig, sshServers } = req.body || {};
+    if (!vobA || !vobB) {
+      return res.status(400).json({ ok: false, error: 'vobA, vobB 파라미터가 필요합니다.' });
+    }
+    const servers = resolveAllSSHServers(sshServers, sshConfig);
+    const { crs } = getLocalDatabase();
+
+    const requestId = `vobcmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const job = { done: 0, total: 0, files: [], filesSkipped: [], finished: false, error: null };
+    vobCompareJobs.set(requestId, job);
+
+    compareVobs(vobA, vobB, crs, servers, {
+      onProgress: ({ done, total, newFiles }) => {
+        job.done = done;
+        job.total = total;
+        job.files.push(...newFiles);
+      }
+    })
+      .then(result => {
+        job.done = result.totalCompared;
+        job.total = result.totalCompared;
+        job.files = result.files; // final sorted order replaces the as-found accumulation above
+        job.filesSkipped = result.filesSkipped;
+        job.finished = true;
+      })
+      .catch(err => {
+        job.error = err.message;
+        job.finished = true;
+      });
+
+    res.json({ ok: true, requestId });
+  } catch (err) {
+    console.error('[VobCompare Error]', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
+  const job = vobCompareJobs.get(req.params.requestId);
+  if (!job) {
+    return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
+  }
+  res.json({
+    ok: true,
+    done: job.done,
+    total: job.total,
+    files: job.files,
+    filesSkipped: job.filesSkipped,
+    finished: job.finished,
+    error: job.error
+  });
+  // Free finished jobs a few seconds after their terminal state was first
+  // observed rather than on this very response — an immediate delete would
+  // 404 a legitimate retry of the client's last poll (lost response, a
+  // second tab open on the same comparison, etc.). A short grace window
+  // costs nothing for a low-traffic, single-operator tool like this.
+  if (job.finished && !job.cleanupScheduled) {
+    job.cleanupScheduled = true;
+    setTimeout(() => vobCompareJobs.delete(req.params.requestId), 30000);
+  }
+});
+
 // Full version chain for one file (0..latest), with each version's producing CR
 // (if any, cross-referenced from checkinLog) and whether that version's diff is
 // already cached from any CR that touched it. Cache lookup is by-crid, so this
 // scans the small set of CRs whose checkinLog actually mentions the file rather
 // than the whole diff cache index.
-app.get('/api/diff-cache/file-version-chain', async (req, res) => {
+app.post('/api/diff-cache/file-version-chain', async (req, res) => {
   try {
-    const filePath = req.query.filePath;
+    const { filePath, checkinLog, sshConfig, sshServers } = req.body || {};
     if (!filePath) {
-      return res.status(400).json({ ok: false, error: 'filePath 쿼리 파라미터가 필요합니다.' });
+      return res.status(400).json({ ok: false, error: 'filePath가 필요합니다.' });
     }
     if (isBinaryFile(filePath)) {
       return res.json({ ok: true, isBinary: true, chain: [] });
@@ -1036,10 +1115,43 @@ app.get('/api/diff-cache/file-version-chain', async (req, res) => {
         version: v,
         crid: match?.crid || null,
         reporter: match?.reporter || null,
+        viewTag: match?.viewTag || null,
         dateSubmitted: match?.dateSubmitted || null,
         lastUpdated: match?.lastUpdated || null,
         cached
       });
+    }
+
+    // Some checkins never go through a tracked CR at all (no crdb### in
+    // their comment, e.g. an ad-hoc fix) — mapFileVersionsToCRs has no way
+    // to know those versions even exist, since it only ever scans CRs'
+    // checkinLogs. Only when at least one version in the chain is missing
+    // author/view/date this way do we pay for a live `cleartool lshistory`
+    // round-trip to fill in exactly those gaps — versions that already have
+    // a CR match are left as-is rather than overwritten, since the CR's own
+    // reporter/dateSubmitted/viewTag are already known-good and a second
+    // SSH round trip for them would be pure waste.
+    const hasGap = chain.some(c => !c.viewTag && !c.dateSubmitted);
+    if (hasGap && (sshConfig || sshServers)) {
+      try {
+        const servers = resolveAllSSHServers(sshServers, sshConfig);
+        const historyRes = await fetchFileVersionHistorySSH(servers, filePath, checkinLog || '', { priority: 'normal' });
+        if (historyRes.ok && historyRes.details) {
+          for (const item of chain) {
+            if (item.viewTag || item.dateSubmitted) continue; // already attributed via a CR
+            const detail = historyRes.details[item.version];
+            if (!detail) continue;
+            item.viewTag = detail.viewTag || null;
+            item.dateSubmitted = detail.date || null;
+            item.reporter = item.reporter || detail.user || null;
+          }
+        }
+      } catch (err) {
+        // Live lookup failing (SSH down, view not mounted, etc.) just means
+        // those gap versions stay blank, same as before this feature existed
+        // — not a reason to fail the whole chain request.
+        console.warn(`[FileVersionChain] lshistory fallback failed for ${filePath}:`, err.message);
+      }
     }
 
     res.json({ ok: true, filePath, latestVersion, chain });

@@ -1389,6 +1389,14 @@ export function mapFileVersionsToCRs(filePath, allCrs) {
         versionToCr.set(verNum, {
           crid: cr.crid,
           checkinLine: l.trim(),
+          // reporter is who filed the CR in Mantis, not necessarily who
+          // actually ran this checkin — the ClearCase view tag on THIS
+          // exact line (e.g. "hyungduk_view") is the only thing the
+          // checkinLog itself asserts about who/where the checkin happened,
+          // so it's offered alongside reporter rather than as a replacement
+          // for it; null when this line's format has no view field at all
+          // (older checkinLog formats).
+          viewTag: extractViewTagFromLine(l),
           reporter: cr.reporter || '',
           dateSubmitted: cr.dateSubmitted || '',
           lastUpdated: cr.lastUpdated || '',
@@ -1701,6 +1709,259 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
     partiallyCachedCrids: Array.from(new Set(partiallyCachedCrids)),
     relatedCrs,
     entries
+  };
+}
+
+/**
+ * For every file that's EVER been checked in through any CR under one VOB,
+ * find the single CR that most recently touched it — i.e. "as of right now,
+ * who/when/which-CR produced the version of this file that's actually sitting
+ * in this VOB". This is the per-file attribution the "VOB 비교" tab needs on
+ * both sides of a diff (author/date/CR), and also the version number to fetch
+ * over SSH for the file's actual current content.
+ *
+ * Deliberately does NOT need a full ClearCase directory listing: two VOBs
+ * branched from the same BASE are only capable of differing on files that
+ * were actually checked in again on one side or the other after the branch —
+ * anything neither side ever touched is still identical to BASE on both, so
+ * comparing "the union of every file any CR under either VOB ever mentioned"
+ * is already a complete and correct set to diff, with zero SSH directory scan.
+ *
+ * Returns a Map<filePath, { crid, reporter, dateSubmitted, lastUpdated,
+ * newVersion, branchPath, checkinLog }>. newVersion/branchPath come from
+ * parsing that CR's checkinLog line for this exact file (same regex
+ * findCheckinLogEntry uses standalone, inlined here since we need it per
+ * matched line rather than per isolated lookup) — null if unparseable, which
+ * callers must treat as "can't fetch live content for this file" rather than
+ * silently defaulting to some version number.
+ */
+// Matches the same /vobs/<category>/<VOBNAME>/<rest> shape as VOB_PATH_RE,
+// but captures <rest> too — getVobFinalFileAttributions keys its Map by
+// <rest> (the path relative to the VOB root) rather than the full absolute
+// path, specifically so compareVobs can match "the same file" across two
+// DIFFERENT VOB names (vobA's /vobs/REL/B/src/foo.c and vobB's
+// /vobs/REL/C/src/foo.c both key to "src/foo.c"). Keying by the full
+// absolute path (as this used to) made every file's key embed its own VOB
+// name, so the two sides' Maps could never share a key and "both sides
+// touched this file" was structurally impossible to detect.
+const VOB_RELATIVE_PATH_RE = /\/vobs\/([^/]+)\/([^/]+)\/(.+)/;
+
+export function getVobFinalFileAttributions(vobName, allCrs) {
+  const attributions = new Map();
+
+  for (const cr of allCrs || []) {
+    if (!cr.checkinLog) continue;
+    const submittedAt = Date.parse(cr.dateSubmitted || cr.lastUpdated || '');
+    const sortKey = isNaN(submittedAt) ? 0 : submittedAt;
+    const lines = cr.checkinLog.split(/\r?\n/);
+
+    for (const l of lines) {
+      if (!l.trim()) continue;
+      const pathMatch = l.match(/(\/vobs\/[a-zA-Z0-9_\-\.\/]+)/);
+      if (!pathMatch) continue;
+      const filePath = pathMatch[1].replace(/(_|@@)\/.*$/, '');
+      if (extractVobFromPath(filePath) !== vobName) continue;
+      const fileNameOnly = filePath.split('/').pop() || filePath;
+      if (isDirectoryElement(fileNameOnly, filePath)) continue;
+
+      const relMatch = VOB_RELATIVE_PATH_RE.exec(filePath);
+      if (!relMatch) continue;
+      const category = relMatch[1];
+      const relativePath = relMatch[3];
+
+      const vMatch = l.match(/(_|@@)(\/[a-zA-Z0-9_\-\.\/]+)\/(\d+)/);
+      if (!vMatch) continue;
+      const branchPath = vMatch[2];
+      const verNum = parseInt(vMatch[3], 10);
+
+      const existing = attributions.get(relativePath);
+      if (existing && existing.sortKey >= sortKey) continue; // existing claim is same-or-newer
+
+      attributions.set(relativePath, {
+        crid: cr.crid,
+        reporter: cr.reporter || '',
+        // See mapFileVersionsToCRs: the view tag on THIS checkin line is
+        // what actually happened here, as opposed to reporter (who filed
+        // the Mantis CR, which can be a different person than whoever ran
+        // this exact checkin).
+        viewTag: extractViewTagFromLine(l),
+        dateSubmitted: cr.dateSubmitted || '',
+        lastUpdated: cr.lastUpdated || '',
+        newVersion: verNum,
+        branchPath,
+        category,
+        filePath,
+        checkinLog: extractFileCheckinLog(cr.checkinLog, filePath),
+        sortKey
+      });
+    }
+  }
+
+  return attributions;
+}
+
+/**
+ * Compare two VOBs branched from the same (or any) BASE — or from each other
+ * (e.g. C branched off B): for every file either side's CR history has ever
+ * touched, fetch each side's actual latest content live over SSH (the diff
+ * cache only ever stores N-1->N patches, not full file snapshots, so there's
+ * no way to reconstruct "current content" from cache alone) and report only
+ * the files whose content differs between the two VOBs — files neither side
+ * changed, or where both sides ended up identical anyway, are entirely
+ * omitted so the result is exactly "what did NOT get merged over".
+ *
+ * getVobFinalFileAttributions keys its Map by path RELATIVE to the VOB root,
+ * so a file CR-attributed under vobA and the "same" file under vobB line up
+ * under one key here even though their absolute ClearCase paths differ (they
+ * literally live under two different VOB directories). A file attributed on
+ * only one side still needs a verdict against the OTHER side's actual
+ * content — that side was simply never re-checked-in there, which could mean
+ * "still identical to BASE" (nothing to report) or "diverged before CR
+ * tracking started" (should still show up) — so fetchOtherSideLive
+ * reconstructs that VOB's absolute path (its own category/name + the shared
+ * relative path) and asks ClearCase directly for whatever is currently
+ * sitting there, rather than assuming "no CR here" means "identical".
+ *
+ * Deliberately bounded to files findCheckinLogEntry-style parsing can
+ * identify: filesSkipped lists any attribution this couldn't resolve to a
+ * fetchable version (so the caller can say "N files couldn't be checked"
+ * rather than silently dropping them).
+ */
+export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) {
+  const attrA = getVobFinalFileAttributions(vobA, allCrs);
+  const attrB = getVobFinalFileAttributions(vobB, allCrs);
+
+  const allRelativePaths = new Set([...attrA.keys(), ...attrB.keys()]);
+  const { fetchFileVersionsSSH, fetchFileVersionHistorySSH } = await import('./ssh.js');
+
+  const batchSize = Math.max(1, sshPool.maxPerHost || 3);
+  const relativePathsList = Array.from(allRelativePaths);
+  const results = [];
+  const filesSkipped = [];
+
+  // Fetch a file this side DOES have a CR attribution for — the version that
+  // attribution names, which is "whatever the latest tracked CR left there".
+  const fetchAttributedSide = async info => {
+    if (!info) return null;
+    try {
+      const res = await fetchFileVersionsSSH(sshServers, info.filePath, info.checkinLog, [info.newVersion], { priority: 'normal' });
+      const match = res.results?.find(r => r.version === info.newVersion);
+      return match ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory } : null;
+    } catch (err) {
+      return { error: err.message };
+    }
+  };
+
+  // Fetch a file THIS side has no CR history for at all: reconstruct its
+  // absolute path under thisVobName using the OTHER side's category/relative
+  // path (both sides share the same VOB directory layout under /vobs), find
+  // its current latest version live, and fetch that. No checkinLog to pass
+  // (we have none for this side) — fetchFileVersionHistorySSH only needs one
+  // to help resolve which view/branch to probe, and falls back fine without it.
+  const fetchUnattributedSide = async (thisVobName, otherInfo, relativePath) => {
+    const absolutePath = `/vobs/${otherInfo.category}/${thisVobName}/${relativePath}`;
+    try {
+      const historyRes = await fetchFileVersionHistorySSH(sshServers, absolutePath, '', { priority: 'normal' });
+      if (!historyRes.ok || historyRes.latestVersion === null || historyRes.latestVersion === undefined) return null;
+      const res = await fetchFileVersionsSSH(sshServers, absolutePath, '', [historyRes.latestVersion], { priority: 'normal' });
+      const match = res.results?.find(r => r.version === historyRes.latestVersion);
+      return match
+        ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory, version: historyRes.latestVersion }
+        : null;
+    } catch (err) {
+      // Most common cause: this file simply doesn't exist under thisVobName
+      // at all (e.g. it was added only after the branch point, or the VOBs
+      // don't actually share this subtree) — not a real error, just "nothing
+      // to compare against", so this is swallowed rather than skipped-with-error.
+      return null;
+    }
+  };
+
+  for (let start = 0; start < relativePathsList.length; start += batchSize) {
+    const batch = relativePathsList.slice(start, start + batchSize);
+    const batchResults = await Promise.all(
+      batch.map(async relativePath => {
+        const infoA = attrA.get(relativePath);
+        const infoB = attrB.get(relativePath);
+
+        const [sideA, sideB] = await Promise.all([
+          infoA ? fetchAttributedSide(infoA) : infoB ? fetchUnattributedSide(vobA, infoB, relativePath) : Promise.resolve(null),
+          infoB ? fetchAttributedSide(infoB) : infoA ? fetchUnattributedSide(vobB, infoA, relativePath) : Promise.resolve(null)
+        ]);
+
+        if ((infoA && sideA?.error) || (infoB && sideB?.error)) {
+          filesSkipped.push({ filePath: relativePath, error: sideA?.error || sideB?.error });
+          return null;
+        }
+
+        // checkinLog line matching (getVobFinalFileAttributions) can't tell a
+        // directory element from a real file purely by name pattern the way
+        // isDirectoryElement does for known junk patterns — ClearCase itself
+        // is the only authority on that, and fetchFileVersionsSSH already
+        // asked it (isDirectory: true when the path resolved to a dir and
+        // content is just an "[DIRECTORY: ...]" placeholder + a one-level ls,
+        // not real file content). Comparing that placeholder text would
+        // surface every VOB's internal directories as "different files".
+        if (sideA?.isDirectory || sideB?.isDirectory) return null;
+
+        const contentA = sideA?.content ?? '';
+        const contentB = sideB?.content ?? '';
+        const identical = contentA === contentB;
+        if (identical) return null;
+
+        return {
+          filePath: relativePath,
+          fileName: relativePath.split('/').pop() || relativePath,
+          a: infoA
+            ? {
+                crid: infoA.crid,
+                reporter: infoA.reporter,
+                viewTag: infoA.viewTag,
+                dateSubmitted: infoA.dateSubmitted,
+                version: infoA.newVersion,
+                checkinLog: infoA.checkinLog,
+                hasHistory: true,
+                content: contentA,
+                base64: sideA?.base64 || ''
+              }
+            : { hasHistory: false, content: contentA, base64: sideA?.base64 || '' },
+          b: infoB
+            ? {
+                crid: infoB.crid,
+                reporter: infoB.reporter,
+                viewTag: infoB.viewTag,
+                dateSubmitted: infoB.dateSubmitted,
+                version: infoB.newVersion,
+                checkinLog: infoB.checkinLog,
+                hasHistory: true,
+                content: contentB,
+                base64: sideB?.base64 || ''
+              }
+            : { hasHistory: false, content: contentB, base64: sideB?.base64 || '' }
+        };
+      })
+    );
+    results.push(...batchResults.filter(Boolean));
+    if (typeof options.onProgress === 'function') {
+      try {
+        options.onProgress({
+          done: Math.min(start + batchSize, relativePathsList.length),
+          total: relativePathsList.length,
+          newFiles: batchResults.filter(Boolean)
+        });
+      } catch (_) {}
+    }
+  }
+
+  results.sort((a, b) => a.filePath.localeCompare(b.filePath));
+
+  return {
+    vobA,
+    vobB,
+    totalCompared: relativePathsList.length,
+    differentCount: results.length,
+    files: results,
+    filesSkipped
   };
 }
 

@@ -281,14 +281,35 @@ const ViewScopedDrilldown: React.FC<{
   const [vobs, setVobs] = useState<VobListItem[]>([]);
   const [loadingVobs, setLoadingVobs] = useState(true);
   const [selectedVob, setSelectedVob] = useState<string | null>(null);
+  const [vobQuery, setVobQuery] = useState('');
 
   const [relatedCrs, setRelatedCrs] = useState<VobRelatedCR[] | null>(null);
   const [entries, setEntries] = useState<VobHistoryEntry[]>([]);
   const [loadingCrs, setLoadingCrs] = useState(false);
   const [crLoadError, setCrLoadError] = useState<string | null>(null);
   const [selectedCrid, setSelectedCrid] = useState<string | null>(null);
+  const [crQuery, setCrQuery] = useState('');
+  const [fileQuery, setFileQuery] = useState('');
 
   const [diffFile, setDiffFile] = useState<{ filePath: string; checkinLog?: string } | null>(null);
+
+  const filteredVobs = useMemo(() => {
+    const q = vobQuery.trim().toLowerCase();
+    if (!q) return vobs;
+    return vobs.filter(v => v.vob.toLowerCase().includes(q));
+  }, [vobs, vobQuery]);
+
+  const filteredCrs = useMemo(() => {
+    if (!relatedCrs) return null;
+    const q = crQuery.trim().toLowerCase();
+    if (!q) return relatedCrs;
+    return relatedCrs.filter(
+      cr =>
+        cr.crid.toLowerCase().includes(q) ||
+        (cr.summary || '').toLowerCase().includes(q) ||
+        (cr.reporter || '').toLowerCase().includes(q)
+    );
+  }, [relatedCrs, crQuery]);
 
   useEffect(() => {
     let cancelled = false;
@@ -328,13 +349,23 @@ const ViewScopedDrilldown: React.FC<{
     setSelectedVob(vob);
     setRelatedCrs(null);
     setEntries([]);
+    setCrQuery('');
+    setFileQuery('');
     loadCrs(vob);
+  };
+
+  const handleSelectCr = (crid: string) => {
+    setSelectedCrid(crid);
+    setFileQuery('');
   };
 
   const filesForSelectedCr = useMemo(() => {
     if (!selectedCrid) return [];
-    return entries.filter(e => e.crid === selectedCrid && !e.isDirectory && !isDirectoryElement(e.fileName, e.filePath, e.unifiedDiff));
-  }, [entries, selectedCrid]);
+    const files = entries.filter(e => e.crid === selectedCrid && !e.isDirectory && !isDirectoryElement(e.fileName, e.filePath, e.unifiedDiff));
+    const q = fileQuery.trim().toLowerCase();
+    if (!q) return files;
+    return files.filter(e => e.fileName.toLowerCase().includes(q) || e.filePath.toLowerCase().includes(q));
+  }, [entries, selectedCrid, fileQuery]);
 
   const selectedCr = useMemo(() => {
     if (!selectedCrid || !relatedCrs) return null;
@@ -348,7 +379,19 @@ const ViewScopedDrilldown: React.FC<{
         <div className="p-3.5 border-b border-slate-800 flex items-center gap-2 text-sm font-bold text-slate-100 shrink-0">
           <GitBranch className="w-4 h-4 text-mantis-400" />
           <span>VOB</span>
-          <span className="text-[11px] font-mono text-slate-500">({vobs.length.toLocaleString()}개)</span>
+          <span className="text-[11px] font-mono text-slate-500">({filteredVobs.length.toLocaleString()}개)</span>
+        </div>
+        <div className="p-2 border-b border-slate-800 shrink-0">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={vobQuery}
+              onChange={e => setVobQuery(e.target.value)}
+              placeholder="VOB 검색..."
+              className="w-full pl-8 pr-3 py-1.5 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-xs font-mono outline-none focus:border-indigo-500/50"
+            />
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {loadingVobs ? (
@@ -356,10 +399,12 @@ const ViewScopedDrilldown: React.FC<{
               <Loader2 className="w-5 h-5 animate-spin" />
               <span className="text-xs">불러오는 중...</span>
             </div>
-          ) : vobs.length === 0 ? (
-            <div className="p-6 text-center text-slate-500 text-xs">이 View가 작업한 VOB가 없습니다.</div>
+          ) : filteredVobs.length === 0 ? (
+            <div className="p-6 text-center text-slate-500 text-xs">
+              {vobQuery ? '검색 결과가 없습니다.' : '이 View가 작업한 VOB가 없습니다.'}
+            </div>
           ) : (
-            vobs.map(v => (
+            filteredVobs.map(v => (
               <button
                 key={v.vob}
                 onClick={() => handleSelectVob(v.vob)}
@@ -399,8 +444,20 @@ const ViewScopedDrilldown: React.FC<{
               </button>
               <span className="text-xs font-bold text-slate-100 font-mono truncate">{selectedVob}</span>
               <span className="text-[11px] font-mono text-slate-500 ml-auto">
-                {relatedCrs ? `${relatedCrs.length.toLocaleString()}건 CR` : ''}
+                {filteredCrs ? `${filteredCrs.length.toLocaleString()}건 CR` : ''}
               </span>
+            </div>
+            <div className="p-2 border-b border-slate-800 shrink-0">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={crQuery}
+                  onChange={e => setCrQuery(e.target.value)}
+                  placeholder="CR 번호, 제목, 작성자 검색..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-xs font-mono outline-none focus:border-indigo-500/50"
+                />
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {loadingCrs ? (
@@ -413,13 +470,15 @@ const ViewScopedDrilldown: React.FC<{
                   <AlertCircle className="w-5 h-5" />
                   <span>{crLoadError}</span>
                 </div>
-              ) : !relatedCrs || relatedCrs.length === 0 ? (
-                <div className="p-6 text-center text-slate-500 text-xs">이 View로 작업한 CR이 없습니다.</div>
+              ) : !filteredCrs || filteredCrs.length === 0 ? (
+                <div className="p-6 text-center text-slate-500 text-xs">
+                  {crQuery ? '검색 결과가 없습니다.' : '이 View로 작업한 CR이 없습니다.'}
+                </div>
               ) : (
-                relatedCrs.map(cr => (
+                filteredCrs.map(cr => (
                   <button
                     key={cr.crid}
-                    onClick={() => setSelectedCrid(cr.crid)}
+                    onClick={() => handleSelectCr(cr.crid)}
                     className={`w-full flex flex-col gap-1 px-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                       selectedCrid === cr.crid
                         ? 'bg-indigo-500/15 border-indigo-500/50'
@@ -483,10 +542,24 @@ const ViewScopedDrilldown: React.FC<{
                 </button>
               )}
             </div>
+            <div className="p-2 border-b border-slate-800 shrink-0">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={fileQuery}
+                  onChange={e => setFileQuery(e.target.value)}
+                  placeholder="파일명 검색..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-xs font-mono outline-none focus:border-indigo-500/50"
+                />
+              </div>
+            </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {filesForSelectedCr.length === 0 ? (
                 <div className="p-6 text-center text-slate-500 text-xs">
-                  이 CR에서 "{viewTag}"로 수정한 파일 정보가 없습니다. (아직 Diff 미수집일 수 있습니다)
+                  {fileQuery
+                    ? '검색 결과가 없습니다.'
+                    : `이 CR에서 "${viewTag}"로 수정한 파일 정보가 없습니다. (아직 Diff 미수집일 수 있습니다)`}
                 </div>
               ) : (
                 filesForSelectedCr.map((entry, idx) => {

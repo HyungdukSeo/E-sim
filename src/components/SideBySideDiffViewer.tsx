@@ -11,6 +11,12 @@ interface SideBySideDiffViewerProps {
   rightSubtitle?: string;
   leftCrid?: string | null;
   rightCrid?: string | null;
+  // Rendered next to the CR badge — the encoding this pane's content was
+  // decoded with (so the user can tell at a glance "this side auto-picked
+  // EUC-KR / UTF-8" without opening a dropdown), typically a small label +
+  // the dropdown that lets them override it.
+  leftEncodingBadge?: React.ReactNode;
+  rightEncodingBadge?: React.ReactNode;
   wrapLines?: boolean;
   onDownloadLeft?: () => void;
   onDownloadRight?: () => void;
@@ -28,6 +34,8 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   rightSubtitle,
   leftCrid,
   rightCrid,
+  leftEncodingBadge,
+  rightEncodingBadge,
   wrapLines = false,
   onDownloadLeft,
   onDownloadRight,
@@ -117,6 +125,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
                 CR #{leftCrid}
               </span>
             )}
+            {leftEncodingBadge}
             {leftSubtitle && <span className="text-[10px] text-slate-500 font-mono truncate">{leftSubtitle}</span>}
           </div>
           {onDownloadLeft && (
@@ -145,6 +154,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
                 CR #{rightCrid}
               </span>
             )}
+            {rightEncodingBadge}
             {rightSubtitle && <span className="text-[10px] text-slate-500 font-mono truncate">{rightSubtitle}</span>}
           </div>
           {onDownloadRight && (
