@@ -2082,6 +2082,193 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
   };
 }
 
+// ---------------------------------------------------------------------------
+// Full VOB compare ("코드 비교"): unlike compareVobs (CR-attribution based —
+// only ever looks at files some tracked CR touched), this walks EVERY file
+// in both VOBs so nothing that was ever changed outside Mantis tracking is
+// missed. A VOB can hold tens of thousands of files, and fetching full
+// content for every single one over SSH would take far too long, so this
+// relies on fetchVobFileListingSSH's single-round-trip size+mtime listing
+// (~15s for ~19k files, measured) to cut the real work down to just the
+// files that need it:
+//   1. A size mismatch proves two files differ without reading either one.
+//   2. A size+mtime MATCH against this VOB's own cached listing from a
+//      previous run means ClearCase has nothing new to say about this file
+//      since last time, so its previous identical/different verdict (cached
+//      on disk, see FULL_COMPARE_CACHE_DIR below) is reused outright.
+//   3. Only the remainder (new, resized, or re-touched-but-same-size files)
+//      ever needs its actual content fetched and diffed.
+const FULL_COMPARE_CACHE_DIR = path.join(DATA_DIR, 'vob_full_compare_cache');
+if (!fs.existsSync(FULL_COMPARE_CACHE_DIR)) {
+  try { fs.mkdirSync(FULL_COMPARE_CACHE_DIR, { recursive: true }); } catch (e) {}
+}
+
+function fullCompareCacheKey(vobA, vobB) {
+  // Order-independent so comparing A-vs-B reuses the same cache as B-vs-A
+  const [x, y] = [vobA, vobB].sort();
+  return `${x}__${y}`;
+}
+
+function loadFullCompareCache(vobA, vobB) {
+  const file = path.join(FULL_COMPARE_CACHE_DIR, `${fullCompareCacheKey(vobA, vobB)}.json`);
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {}
+  return { entries: {} }; // relativePath -> { sizeA, sizeB, mtimeA, mtimeB, identical }
+}
+
+function saveFullCompareCache(vobA, vobB, data) {
+  const file = path.join(FULL_COMPARE_CACHE_DIR, `${fullCompareCacheKey(vobA, vobB)}.json`);
+  try {
+    if (!fs.existsSync(FULL_COMPARE_CACHE_DIR)) fs.mkdirSync(FULL_COMPARE_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(data));
+  } catch (e) {
+    console.warn('[FullCompareCache] Failed to save:', e.message);
+  }
+}
+
+/**
+ * Full-VOB "코드 비교": every file either VOB has, not just CR-touched ones.
+ * See the block comment above for the size/mtime pre-filter strategy that
+ * makes this feasible on VOBs with tens of thousands of files.
+ */
+export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
+  const { fetchVobFileListingSSH, readLiveFileContentSSH } = await import('./ssh.js');
+
+  if (typeof options.onProgress === 'function') {
+    try { options.onProgress({ phase: 'listing', done: 0, total: 0 }); } catch (_) {}
+  }
+
+  const [listingA, listingB] = await Promise.all([
+    fetchVobFileListingSSH(sshServers, vobA, { priority: 'normal' }),
+    fetchVobFileListingSSH(sshServers, vobB, { priority: 'normal' })
+  ]);
+
+  const cache = loadFullCompareCache(vobA, vobB);
+  const cacheEntries = cache.entries || {};
+
+  const allRelativePaths = new Set([...listingA.files.keys(), ...listingB.files.keys()]);
+  const relativePathsList = Array.from(allRelativePaths);
+
+  const results = [];
+  const filesSkipped = [];
+  const newCacheEntries = {};
+  const toFetch = [];
+
+  for (const relativePath of relativePathsList) {
+    const fileName = relativePath.split('/').pop() || relativePath;
+    if (isBinaryFile(fileName, relativePath)) continue;
+
+    const metaA = listingA.files.get(relativePath) || null;
+    const metaB = listingB.files.get(relativePath) || null;
+
+    // Present on only one side: always a real difference, no content fetch
+    // needed to prove it (identical-content-but-missing-on-one-side is not
+    // a real scenario — if it's missing, it's missing).
+    if (!metaA || !metaB) {
+      results.push({
+        filePath: relativePath,
+        fileName,
+        onlyIn: metaA ? 'a' : 'b',
+        a: metaA ? { absolutePath: metaA.absolutePath, size: metaA.size } : { absolutePath: null },
+        b: metaB ? { absolutePath: metaB.absolutePath, size: metaB.size } : { absolutePath: null }
+      });
+      continue;
+    }
+
+    // Size differs: definitely different, skip content fetch entirely.
+    if (metaA.size !== metaB.size) {
+      results.push({
+        filePath: relativePath,
+        fileName,
+        a: { absolutePath: metaA.absolutePath, size: metaA.size },
+        b: { absolutePath: metaB.absolutePath, size: metaB.size }
+      });
+      newCacheEntries[relativePath] = { sizeA: metaA.size, sizeB: metaB.size, mtimeA: metaA.mtime, mtimeB: metaB.mtime, identical: false };
+      continue;
+    }
+
+    // Same size: check whether this exact pairing was already resolved by a
+    // previous full compare (mtimes on both sides unchanged since then).
+    const cached = cacheEntries[relativePath];
+    if (cached && cached.sizeA === metaA.size && cached.sizeB === metaB.size &&
+        cached.mtimeA === metaA.mtime && cached.mtimeB === metaB.mtime) {
+      newCacheEntries[relativePath] = cached;
+      if (!cached.identical) {
+        results.push({
+          filePath: relativePath,
+          fileName,
+          a: { absolutePath: metaA.absolutePath, size: metaA.size },
+          b: { absolutePath: metaB.absolutePath, size: metaB.size },
+          fromCache: true
+        });
+      }
+      continue;
+    }
+
+    toFetch.push({ relativePath, fileName, metaA, metaB });
+  }
+
+  const batchSize = Math.max(1, sshPool.maxPerHost || 3);
+  let done = 0;
+  const total = toFetch.length;
+  if (typeof options.onProgress === 'function') {
+    try { options.onProgress({ phase: 'comparing', done: 0, total }); } catch (_) {}
+  }
+
+  for (let start = 0; start < toFetch.length; start += batchSize) {
+    const batch = toFetch.slice(start, start + batchSize);
+    const batchResults = await Promise.all(
+      batch.map(async ({ relativePath, fileName, metaA, metaB }) => {
+        try {
+          // The full listing already resolved each side's absolute LIVE path
+          // (the view's current checked-out content, no @@/branch/N version
+          // suffix needed) — read it directly rather than going through the
+          // CR-oriented version-suffix helpers, which assume a checkinLog to
+          // resolve a branch/version from and don't apply here.
+          const [contentA, contentB] = await Promise.all([
+            readLiveFileContentSSH(sshServers, metaA.absolutePath, listingA.serverHost),
+            readLiveFileContentSSH(sshServers, metaB.absolutePath, listingB.serverHost)
+          ]);
+          const identical = contentA === contentB;
+          newCacheEntries[relativePath] = { sizeA: metaA.size, sizeB: metaB.size, mtimeA: metaA.mtime, mtimeB: metaB.mtime, identical };
+          if (identical) return null;
+          return {
+            filePath: relativePath,
+            fileName,
+            a: { absolutePath: metaA.absolutePath, size: metaA.size, content: contentA },
+            b: { absolutePath: metaB.absolutePath, size: metaB.size, content: contentB }
+          };
+        } catch (err) {
+          filesSkipped.push({ filePath: relativePath, error: err.message });
+          return null;
+        }
+      })
+    );
+    const newFiles = batchResults.filter(Boolean);
+    results.push(...newFiles);
+    done += batch.length;
+    if (typeof options.onProgress === 'function') {
+      try { options.onProgress({ phase: 'comparing', done, total, newFiles }); } catch (_) {}
+    }
+  }
+
+  saveFullCompareCache(vobA, vobB, { entries: newCacheEntries, savedAt: new Date().toISOString() });
+
+  results.sort((a, b) => a.filePath.localeCompare(b.filePath));
+
+  return {
+    vobA,
+    vobB,
+    totalFilesA: listingA.fileCount,
+    totalFilesB: listingB.fileCount,
+    totalCompared: relativePathsList.length,
+    differentCount: results.length,
+    files: results,
+    filesSkipped
+  };
+}
+
 /**
  * Automated audit & priority collection routine for a VOB:
  * 1. Audits all candidate CRs in this VOB.

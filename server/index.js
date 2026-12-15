@@ -11,7 +11,7 @@ import { syncMantisData, getLocalDatabase, reloadDatabase, importDatabase, fetch
 import { processAiQuery, analyzeSingleCRDiff, compareMultipleCRDiffs, generateCRKnowledge, saveCRKnowledge, batchGenerateKnowledge } from './ai.js';
 import { testSSHConnection, fetchFileDiffSSH, fetchFileVersionHistorySSH, fetchFileVersionsSSH } from './ssh.js';
 import { getClaudeModels, getAntigravityModels, getCodexModels, getOmniRouteModels, getAIProvidersStatus, checkOmniRouteStatus, findCommandPath } from './cli-models.js';
-import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, compareVobs, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
+import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, compareVobs, compareVobsFull, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
 import { sshPool } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
@@ -1090,6 +1090,94 @@ app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
 // full content on every poll (see toLiteCompareFile above).
 app.get('/api/diff-cache/vobs/compare/:requestId/file', (req, res) => {
   const job = vobCompareJobs.get(req.params.requestId);
+  if (!job) {
+    return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
+  }
+  const { filePath } = req.query;
+  const file = job.files.find(f => f.filePath === filePath);
+  if (!file) {
+    return res.status(404).json({ ok: false, error: '해당 파일을 찾을 수 없습니다.' });
+  }
+  res.json({ ok: true, file });
+});
+
+// "코드 비교": full-VOB compare across every file in both VOBs (not just
+// CR-attributed ones), fire-and-poll the same way as /vobs/compare above —
+// see compareVobsFull's own comment in diff-cache.js for why this can take
+// longer but still stays feasible even on VOBs with tens of thousands of
+// files.
+const vobCompareFullJobs = new Map(); // requestId -> { phase, done, total, files: [], filesSkipped: [], finished, error }
+
+app.post('/api/diff-cache/vobs/compare-full', async (req, res) => {
+  try {
+    const { vobA, vobB, sshConfig, sshServers } = req.body || {};
+    if (!vobA || !vobB) {
+      return res.status(400).json({ ok: false, error: 'vobA, vobB 파라미터가 필요합니다.' });
+    }
+    const servers = resolveAllSSHServers(sshServers, sshConfig);
+
+    const requestId = `vobcmpfull_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const job = { phase: 'listing', done: 0, total: 0, files: [], filesSkipped: [], finished: false, error: null };
+    vobCompareFullJobs.set(requestId, job);
+
+    compareVobsFull(vobA, vobB, servers, {
+      onProgress: ({ phase, done, total, newFiles }) => {
+        job.phase = phase;
+        job.done = done;
+        job.total = total;
+        if (newFiles) job.files.push(...newFiles);
+      }
+    })
+      .then(result => {
+        job.phase = 'done';
+        job.done = result.totalCompared;
+        job.total = result.totalCompared;
+        job.files = result.files; // final sorted order replaces the as-found accumulation above
+        job.filesSkipped = result.filesSkipped;
+        job.totalFilesA = result.totalFilesA;
+        job.totalFilesB = result.totalFilesB;
+        job.finished = true;
+      })
+      .catch(err => {
+        job.error = err.message;
+        job.finished = true;
+      });
+
+    res.json({ ok: true, requestId });
+  } catch (err) {
+    console.error('[VobCompareFull Error]', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/diff-cache/vobs/compare-full/:requestId/progress', (req, res) => {
+  const job = vobCompareFullJobs.get(req.params.requestId);
+  if (!job) {
+    return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
+  }
+  res.json({
+    ok: true,
+    phase: job.phase,
+    done: job.done,
+    total: job.total,
+    totalFilesA: job.totalFilesA,
+    totalFilesB: job.totalFilesB,
+    // Same content-stripping as /vobs/compare/:id/progress above — a
+    // full-VOB compare can accumulate far more differing files, so this
+    // matters even more here.
+    files: job.files.map(toLiteCompareFile),
+    filesSkipped: job.filesSkipped,
+    finished: job.finished,
+    error: job.error
+  });
+  if (job.finished && !job.cleanupScheduled) {
+    job.cleanupScheduled = true;
+    setTimeout(() => vobCompareFullJobs.delete(req.params.requestId), 30000);
+  }
+});
+
+app.get('/api/diff-cache/vobs/compare-full/:requestId/file', (req, res) => {
+  const job = vobCompareFullJobs.get(req.params.requestId);
   if (!job) {
     return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
   }

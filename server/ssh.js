@@ -1033,3 +1033,165 @@ async function _fetchFileDiffSSHImpl(config, filePath, checkinLog = '', options 
     }
   }
 }
+
+/**
+ * Lists every regular file under one VOB with its size + mtime in a SINGLE
+ * SSH round-trip, using the OS `find -printf` (not `cleartool find`, which
+ * measured about the same wall-clock but adds ClearCase's own metadata
+ * lookups per entry for no benefit here — plain `find` walking the MVFS
+ * mount is equally complete for a already-mounted/started view). Measured
+ * against a real 18.9k-file VOB: ~13-15s for the whole listing, vs. 64s+ for
+ * naively running `ls` per file (one process fork per file dominates that
+ * approach's cost) — so this is what makes the full-VOB compare ("코드 비교")
+ * even feasible: without size+mtime up front, telling apart "actually
+ * changed" from "identical" would require fetching full content for every
+ * file on both sides.
+ *
+ * Returned sizes/mtimes are used purely as a cheap pre-filter (see
+ * compareVobsFull in diff-cache.js): a size mismatch proves the files
+ * differ without ever reading content, and a size+mtime match across two
+ * full-VOB scans of the SAME vob is used to skip re-fetching content for
+ * files unchanged since the last compare (cached by compareVobsFull).
+ */
+export async function fetchVobFileListingSSH(configOrServers, vobName, options = {}) {
+  const servers = normalizeServerList(configOrServers);
+  if (servers.length === 0) {
+    throw new Error('설정된 유효한 ClearCase SSH 서버가 없습니다.');
+  }
+
+  const attemptedErrors = [];
+  for (let i = 0; i < servers.length; i++) {
+    const server = servers[i];
+    const serverLabel = server.name ? `${server.name} (${server.host})` : server.host;
+    let handle;
+    try {
+      const targetView = server.view || 'hyungduk_view';
+      handle = await sshPool.acquire(server, { priority: options.priority || 'background', timeout: 15000 });
+      const conn = handle.conn;
+
+      const envPrefix = 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:/usr/local/bin:/usr/bin:/bin:$PATH;';
+      await execSSHBuffer(conn, `/bin/sh -c '${envPrefix} cleartool startview "${targetView}" 2>/dev/null || true'`, 5000);
+
+      // vobName may be either a bare name ("SSW_KTC4_41A") or already a full
+      // tag ("/vobs/REL/SSW_KTC4_41A") — resolve it via lsvob's own listing
+      // (parsed here in JS, not awk, since `cleartool lsvob`'s field layout —
+      // "* /vobs/CAT/NAME /net/.../x.vbs public" — has a variable leading
+      // "*"/"." column depending on mount state) rather than guessing the
+      // category.
+      const lsvobCmd = `/bin/sh -c '${envPrefix} cleartool lsvob 2>/dev/null'`;
+      let realVobPath = '';
+      try {
+        const { buffer } = await execSSHBuffer(conn, lsvobCmd, 8000);
+        const lsvobOut = buffer.toString('utf8');
+        for (const line of lsvobOut.split('\n')) {
+          const m = line.match(/(\/vobs\/[^\s]+)/);
+          if (m && (m[1] === `/vobs/${vobName.replace(/^\/vobs\//, '')}` || m[1].endsWith(`/${vobName}`))) {
+            realVobPath = m[1];
+            break;
+          }
+        }
+      } catch (_) {}
+
+      const vobViewPath = realVobPath
+        ? `/view/${targetView}${realVobPath}`
+        : `/view/${targetView}/vobs/REL/${vobName}`;
+
+      const listCmd = `/bin/sh -c '${envPrefix} find "${vobViewPath}" -type f -printf "%p|%s|%T@\\n" 2>/dev/null'`;
+      const { buffer } = await execSSHBuffer(conn, listCmd, Math.max(60000, options.timeoutMs || 90000));
+      const out = buffer.toString('utf8');
+      if (!out.trim()) {
+        throw new Error(`VOB(${vobName})에서 파일 목록을 가져오지 못했습니다 (경로: ${vobViewPath}).`);
+      }
+
+      const files = new Map(); // relativePath (within VOB root) -> { size, mtime, absolutePath }
+      for (const line of out.split('\n')) {
+        if (!line) continue;
+        const idx2 = line.lastIndexOf('|');
+        const idx1 = line.lastIndexOf('|', idx2 - 1);
+        if (idx1 === -1 || idx2 === -1) continue;
+        const absolutePath = line.slice(0, idx1);
+        const size = parseInt(line.slice(idx1 + 1, idx2), 10);
+        const mtime = parseFloat(line.slice(idx2 + 1));
+        if (isNaN(size)) continue;
+        // relativePath is everything after /view/<tag>/vobs/<category>/<vobName>/
+        const afterVob = absolutePath.startsWith(vobViewPath + '/') ? absolutePath.slice(vobViewPath.length + 1) : null;
+        if (!afterVob) continue;
+        files.set(afterVob, { size, mtime: isNaN(mtime) ? null : mtime, absolutePath });
+      }
+
+      return {
+        ok: true,
+        vobName,
+        vobPath: vobViewPath,
+        fileCount: files.size,
+        files,
+        serverHost: server.host,
+        serverName: server.name || server.host
+      };
+    } catch (err) {
+      attemptedErrors.push(`${serverLabel}: ${err.message}`);
+    } finally {
+      if (handle) { try { handle.release(); } catch (e) {} }
+    }
+  }
+
+  throw new Error(
+    `등록된 ${servers.length}대 ClearCase 서버에서 VOB(${vobName})의 파일 목록을 가져오지 못했습니다:\n` +
+    attemptedErrors.map(e => `• ${e}`).join('\n')
+  );
+}
+
+/**
+ * Reads one file's current LIVE content (whatever is checked out in the
+ * view right now — no @@/branch/N version suffix) given the exact absolute
+ * view path that fetchVobFileListingSSH already resolved. Used by
+ * compareVobsFull, which already has that absolute path per file from the
+ * listing step and has no checkinLog to resolve a version suffix from
+ * (unlike compareVobs, which always has a CR behind every file it looks at).
+ *
+ * preferredHost, when given, is tried FIRST — compareVobsFull passes the
+ * host that fetchVobFileListingSSH's own listing for this VOB actually
+ * succeeded on, since that's already proof this VOB (and so this file) is
+ * mounted there. Without this, every file would probe servers in the
+ * caller's default order and hit "not a registered VOB tag" on every host
+ * that doesn't carry this particular VOB before ever reaching the one that
+ * does — confirmed: SSW_KTC4_50A exists only on ATLAS (192.168.191.11), not
+ * ARENA (172.16.70.5), so trying ARENA first for every one of its ~18k
+ * files silently read back empty content and made every file look
+ * "different" even when truly identical.
+ */
+export async function readLiveFileContentSSH(configOrServers, absolutePath, preferredHost = null) {
+  let servers = normalizeServerList(configOrServers);
+  if (servers.length === 0) {
+    throw new Error('설정된 유효한 ClearCase SSH 서버가 없습니다.');
+  }
+  if (preferredHost) {
+    servers = [...servers].sort((a, b) => (a.host === preferredHost ? -1 : 0) - (b.host === preferredHost ? -1 : 0));
+  }
+
+  const envPrefix = 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:/usr/local/bin:/usr/bin:/bin:$PATH;';
+  const attemptedErrors = [];
+  for (const server of servers) {
+    let handle;
+    try {
+      handle = await sshPool.acquire(server, { priority: 'normal', timeout: 15000 });
+      const cmd = `/bin/sh -c '${envPrefix} cat "${absolutePath}" 2>&1'`;
+      const { buffer } = await execSSHBuffer(handle.conn, cmd, 10000);
+      const text = smartDecode(buffer);
+      // cat's own error text ("No such file or directory", "not a registered
+      // VOB tag") lands in this same stdout+stderr buffer — treat it as a
+      // miss on this server and fall through to the next one rather than
+      // returning it as if it were real file content.
+      if (text.includes('No such file or directory') || text.includes('not a registered VOB tag')) {
+        attemptedErrors.push(`${server.host}: ${text.trim().slice(0, 200)}`);
+        continue;
+      }
+      return text;
+    } catch (err) {
+      attemptedErrors.push(`${server.host}: ${err.message}`);
+    } finally {
+      if (handle) { try { handle.release(); } catch (e) {} }
+    }
+  }
+  throw new Error(`파일(${absolutePath})을 어느 서버에서도 읽지 못했습니다:\n` + attemptedErrors.map(e => `• ${e}`).join('\n'));
+}

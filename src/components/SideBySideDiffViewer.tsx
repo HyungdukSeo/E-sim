@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState, useEffect } from 'react';
 import { Download, ChevronUp, ChevronDown, WrapText, ArrowLeftRight } from 'lucide-react';
-import { computeAlignedDiff, AlignedDiffRow, DiffChunk } from '../utils/diffAligner';
+import { computeAlignedDiff, AlignedDiffRow, DiffChunk, DiffOptions } from '../utils/diffAligner';
 
 interface SideBySideDiffViewerProps {
   leftContent: string;
@@ -24,6 +24,10 @@ interface SideBySideDiffViewerProps {
   // since callers comparing two versions of the SAME file's real edit
   // history generally want every byte difference visible.
   ignoreWhitespace?: boolean;
+  // Full option set (whitespace mode + comment stripping) — when given,
+  // this takes precedence over the plain ignoreWhitespace boolean above
+  // (kept for existing simple callers).
+  diffOptions?: DiffOptions;
   onDownloadLeft?: () => void;
   onDownloadRight?: () => void;
   onSwap?: () => void;
@@ -44,6 +48,7 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   rightEncodingBadge,
   wrapLines = false,
   ignoreWhitespace = false,
+  diffOptions,
   onDownloadLeft,
   onDownloadRight,
   onSwap
@@ -52,8 +57,8 @@ export const SideBySideDiffViewer: React.FC<SideBySideDiffViewerProps> = ({
   const [currentChunkIndex, setCurrentChunkIndex] = useState<number>(-1);
 
   const { rows, chunks, totalChanges } = useMemo(() => {
-    return computeAlignedDiff(leftContent, rightContent, ignoreWhitespace);
-  }, [leftContent, rightContent, ignoreWhitespace]);
+    return computeAlignedDiff(leftContent, rightContent, diffOptions ?? ignoreWhitespace);
+  }, [leftContent, rightContent, ignoreWhitespace, diffOptions]);
 
   // Navigate to chunk
   const jumpToChunk = (index: number) => {

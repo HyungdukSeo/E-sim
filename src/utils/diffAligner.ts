@@ -28,17 +28,98 @@ export interface AlignedDiffResult {
   totalChanges: number;
 }
 
-export function computeAlignedDiff(leftText: string, rightText: string, ignoreWhitespace: boolean = false): AlignedDiffResult {
+// How whitespace differences are treated when deciding if two lines count
+// as "the same line" — mirrors a typical code-diff tool's options (see the
+// 코드 비교 비교 옵션 panel): 'all' compares every byte verbatim, the
+// leading/trailing/consecutive variants strip or collapse just that part
+// before comparing, and 'ignore' drops all whitespace entirely (so e.g.
+// "a=1;" and "a = 1 ;" count as identical).
+export type WhitespaceMode = 'all' | 'leading' | 'trailing' | 'consecutive' | 'ignore';
+
+export interface DiffOptions {
+  whitespaceMode?: WhitespaceMode;
+  // Strips a trailing "//..." or "/*...*/"-style comment before comparing a
+  // line — intentionally simple (not real tokenization, so a "//" inside a
+  // string literal is also stripped) to match what a quick visual code
+  // compare is actually used for: ignoring comment-only edits, not fully
+  // parsing the language.
+  ignoreComments?: boolean;
+}
+
+function applyWhitespaceMode(line: string, mode: WhitespaceMode): string {
+  switch (mode) {
+    case 'leading': return line.replace(/^[ \t]+/, '');
+    case 'trailing': return line.replace(/[ \t]+$/, '');
+    case 'consecutive': return line.replace(/[ \t]+/g, ' ');
+    case 'ignore': return line.replace(/[ \t]+/g, '');
+    default: return line;
+  }
+}
+
+function stripTrailingComment(line: string): string {
+  // Cheapest-possible heuristic: find the first "//" or "/*" that isn't
+  // inside an (equally heuristic) quoted string and cut from there. Good
+  // enough for a quick visual compare across two whole VOBs; not a real
+  // lexer, so edge cases (// inside a string) can mis-strip — acceptable
+  // for this ignore-only, opt-in filter.
+  let inSingle = false, inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    const next = line[i + 1];
+    if (!inDouble && c === "'" && line[i - 1] !== '\\') inSingle = !inSingle;
+    else if (!inSingle && c === '"' && line[i - 1] !== '\\') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && c === '/' && (next === '/' || next === '*')) {
+      return line.slice(0, i).replace(/[ \t]+$/, '');
+    }
+  }
+  return line;
+}
+
+function preprocessLine(line: string, opts: DiffOptions): string {
+  let out = opts.ignoreComments ? stripTrailingComment(line) : line;
+  out = applyWhitespaceMode(out, opts.whitespaceMode || 'all');
+  return out;
+}
+
+export function computeAlignedDiff(
+  leftText: string,
+  rightText: string,
+  ignoreWhitespaceOrOptions: boolean | DiffOptions = false
+): AlignedDiffResult {
   if (!leftText && !rightText) {
     return { rows: [], chunks: [], totalChanges: 0 };
   }
 
-  // jsdiff's own ignoreWhitespace trims leading/trailing whitespace per line
-  // and collapses runs of internal whitespace to one space before comparing
-  // — exactly "tabs vs 4 spaces" (and similar reformatting-only diffs)
-  // without touching the actual displayed text, which still renders with
-  // its real whitespace untouched below.
-  const changes: Change[] = diffLines(leftText, rightText, { ignoreWhitespace });
+  const opts: DiffOptions = typeof ignoreWhitespaceOrOptions === 'boolean'
+    ? { whitespaceMode: ignoreWhitespaceOrOptions ? 'ignore' : 'all' }
+    : ignoreWhitespaceOrOptions;
+  const needsPreprocessing = (opts.whitespaceMode && opts.whitespaceMode !== 'all') || opts.ignoreComments;
+
+  // jsdiff's diffLines in this version has no per-line comparator hook, only
+  // its own built-in ignoreWhitespace (trim + collapse-internal-runs) — not
+  // enough for the fuller option set above (leading-only/trailing-only/
+  // consecutive-only/ignore-all + comment stripping). So instead: diff the
+  // NORMALIZED text (one call, so jsdiff's own line-splitting/matching logic
+  // still does all the real diffing work), then look up each resulting
+  // line's REAL original text by position — diffLines never merges or drops
+  // a line, every line in its output corresponds 1:1, in order, to one line
+  // of its input, so walking an index cursor through leftLines/rightLines as
+  // normalized lines are consumed recovers the real text to actually render.
+  let leftLines = leftText.split('\n');
+  let rightLines = rightText.split('\n');
+  let diffInputLeft = leftText;
+  let diffInputRight = rightText;
+  let leftCursor = 0;
+  let rightCursor = 0;
+  const nextRealLeftLine = () => leftLines[leftCursor++] ?? '';
+  const nextRealRightLine = () => rightLines[rightCursor++] ?? '';
+
+  if (needsPreprocessing) {
+    diffInputLeft = leftLines.map(l => preprocessLine(l, opts)).join('\n');
+    diffInputRight = rightLines.map(l => preprocessLine(l, opts)).join('\n');
+  }
+
+  const changes: Change[] = diffLines(diffInputLeft, diffInputRight, {});
   const rows: AlignedDiffRow[] = [];
   const chunks: DiffChunk[] = [];
   let totalChanges = 0;
@@ -51,27 +132,32 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
     const current = changes[i];
     const next = i + 1 < changes.length ? changes[i + 1] : null;
 
+    // current.value/next.value below are counted for LINE COUNTS only (how
+    // many lines jsdiff decided were removed/added/unchanged) — the actual
+    // text rendered always comes from nextRealLeftLine()/nextRealRightLine(),
+    // which walk the ORIGINAL (non-normalized) lines in lockstep, so the
+    // screen always shows real content even when whitespace/comment
+    // normalization changed what jsdiff compared.
+    const countLines = (value: string) => value.replace(/\n$/, '').split('\n').length;
+
     // Check for a modified block: removed followed by added, or added followed by removed
     if (current.removed && next && next.added) {
       // Modified chunk (replace)
-      const removedLines = current.value.replace(/\n$/, '').split('\n');
-      const addedLines = next.value.replace(/\n$/, '').split('\n');
-      const maxLen = Math.max(removedLines.length, addedLines.length);
+      const removedCount = countLines(current.value);
+      const addedCount = countLines(next.value);
+      const maxLen = Math.max(removedCount, addedCount);
 
       const chunkStartRow = rows.length;
       const leftStart = leftLineNum;
       const rightStart = rightLineNum;
 
       for (let k = 0; k < maxLen; k++) {
-        const leftTxt = k < removedLines.length ? removedLines[k] : '';
-        const rightTxt = k < addedLines.length ? addedLines[k] : '';
-
-        const leftLine: DiffLine = k < removedLines.length
-          ? { lineNum: leftLineNum++, text: leftTxt, type: 'removed' }
+        const leftLine: DiffLine = k < removedCount
+          ? { lineNum: leftLineNum++, text: nextRealLeftLine(), type: 'removed' }
           : { lineNum: null, text: '', type: 'spacer' };
 
-        const rightLine: DiffLine = k < addedLines.length
-          ? { lineNum: rightLineNum++, text: rightTxt, type: 'added' }
+        const rightLine: DiffLine = k < addedCount
+          ? { lineNum: rightLineNum++, text: nextRealRightLine(), type: 'added' }
           : { lineNum: null, text: '', type: 'spacer' };
 
         rows.push({
@@ -94,24 +180,21 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       i += 2;
     } else if (current.added && next && next.removed) {
       // Inverted modified chunk
-      const addedLines = current.value.replace(/\n$/, '').split('\n');
-      const removedLines = next.value.replace(/\n$/, '').split('\n');
-      const maxLen = Math.max(removedLines.length, addedLines.length);
+      const addedCount = countLines(current.value);
+      const removedCount = countLines(next.value);
+      const maxLen = Math.max(removedCount, addedCount);
 
       const chunkStartRow = rows.length;
       const leftStart = leftLineNum;
       const rightStart = rightLineNum;
 
       for (let k = 0; k < maxLen; k++) {
-        const leftTxt = k < removedLines.length ? removedLines[k] : '';
-        const rightTxt = k < addedLines.length ? addedLines[k] : '';
-
-        const leftLine: DiffLine = k < removedLines.length
-          ? { lineNum: leftLineNum++, text: leftTxt, type: 'removed' }
+        const leftLine: DiffLine = k < removedCount
+          ? { lineNum: leftLineNum++, text: nextRealLeftLine(), type: 'removed' }
           : { lineNum: null, text: '', type: 'spacer' };
 
-        const rightLine: DiffLine = k < addedLines.length
-          ? { lineNum: rightLineNum++, text: rightTxt, type: 'added' }
+        const rightLine: DiffLine = k < addedCount
+          ? { lineNum: rightLineNum++, text: nextRealRightLine(), type: 'added' }
           : { lineNum: null, text: '', type: 'spacer' };
 
         rows.push({
@@ -134,13 +217,13 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       i += 2;
     } else if (current.removed) {
       // Only removed lines
-      const removedLines = current.value.replace(/\n$/, '').split('\n');
+      const removedCount = countLines(current.value);
       const chunkStartRow = rows.length;
       const leftStart = leftLineNum;
 
-      for (const line of removedLines) {
+      for (let k = 0; k < removedCount; k++) {
         rows.push({
-          left: { lineNum: leftLineNum++, text: line, type: 'removed' },
+          left: { lineNum: leftLineNum++, text: nextRealLeftLine(), type: 'removed' },
           right: { lineNum: null, text: '', type: 'spacer' },
           isModified: true
         });
@@ -149,7 +232,7 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       chunks.push({
         type: 'removed',
         startRow: chunkStartRow,
-        rowCount: removedLines.length,
+        rowCount: removedCount,
         leftLineStart: leftStart,
         leftLineEnd: leftLineNum - 1,
         rightLineStart: null,
@@ -159,14 +242,14 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       i++;
     } else if (current.added) {
       // Only added lines
-      const addedLines = current.value.replace(/\n$/, '').split('\n');
+      const addedCount = countLines(current.value);
       const chunkStartRow = rows.length;
       const rightStart = rightLineNum;
 
-      for (const line of addedLines) {
+      for (let k = 0; k < addedCount; k++) {
         rows.push({
           left: { lineNum: null, text: '', type: 'spacer' },
-          right: { lineNum: rightLineNum++, text: line, type: 'added' },
+          right: { lineNum: rightLineNum++, text: nextRealRightLine(), type: 'added' },
           isModified: true
         });
       }
@@ -174,7 +257,7 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       chunks.push({
         type: 'added',
         startRow: chunkStartRow,
-        rowCount: addedLines.length,
+        rowCount: addedCount,
         leftLineStart: null,
         leftLineEnd: null,
         rightLineStart: rightStart,
@@ -184,11 +267,11 @@ export function computeAlignedDiff(leftText: string, rightText: string, ignoreWh
       i++;
     } else {
       // Unchanged lines
-      const unchangedLines = current.value.replace(/\n$/, '').split('\n');
-      for (const line of unchangedLines) {
+      const unchangedCount = countLines(current.value);
+      for (let k = 0; k < unchangedCount; k++) {
         rows.push({
-          left: { lineNum: leftLineNum++, text: line, type: 'unchanged' },
-          right: { lineNum: rightLineNum++, text: line, type: 'unchanged' },
+          left: { lineNum: leftLineNum++, text: nextRealLeftLine(), type: 'unchanged' },
+          right: { lineNum: rightLineNum++, text: nextRealRightLine(), type: 'unchanged' },
           isModified: false
         });
       }

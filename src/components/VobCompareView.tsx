@@ -35,6 +35,7 @@ import {
   VobCompareFile
 } from '../services/api';
 import { SideBySideDiffViewer } from './SideBySideDiffViewer';
+import { VobCompareFullPanel } from './VobCompareFullPanel';
 import { FileVersionChainPanel } from './VobHistoryView';
 import { SSHConfig } from '../types/cr';
 import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
@@ -85,6 +86,58 @@ function sortedChildKeys(node: CompareTreeNode): string[] {
     return a.localeCompare(b);
   });
 }
+
+// Dropdown button + checklist for one side's CR filter — unchecking a CR
+// here removes (from the already-fetched result, no server round-trip)
+// every file whose difference on THIS side is solely attributed to that CR.
+const CrFilterDropdown: React.FC<{
+  label: string;
+  side: 'a' | 'b';
+  colorClass: string;
+  cridCounts: Array<[string, number]>;
+  uncheckedCrids: Set<string>;
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  onToggleCrid: (crid: string) => void;
+}> = ({ label, colorClass, cridCounts, uncheckedCrids, isOpen, onToggleOpen, onToggleCrid }) => {
+  if (cridCounts.length === 0) return null;
+  return (
+    <div className="relative">
+      <button
+        onClick={onToggleOpen}
+        className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-mono cursor-pointer ${colorClass}`}
+      >
+        {label} 목록
+        {uncheckedCrids.size > 0 && (
+          <span className="px-1 rounded bg-slate-950/50 text-[10px]">{uncheckedCrids.size}개 제외됨</span>
+        )}
+        <ChevronDown className="w-3 h-3" />
+      </button>
+      {isOpen && (
+        <div
+          className="absolute left-0 top-full mt-1 z-50 w-64 max-h-80 overflow-y-auto bg-slate-900 border border-slate-700 rounded-lg shadow-xl p-1.5 space-y-0.5"
+          onMouseLeave={onToggleOpen}
+        >
+          {cridCounts.map(([crid, count]) => (
+            <label
+              key={crid}
+              className="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-800 cursor-pointer select-none text-[11px] text-slate-200"
+            >
+              <input
+                type="checkbox"
+                checked={!uncheckedCrids.has(crid)}
+                onChange={() => onToggleCrid(crid)}
+                className="accent-mantis-500 cursor-pointer"
+              />
+              <span className="font-mono flex-1 truncate">CR #{crid}</span>
+              <span className="font-mono text-slate-500">{count}</span>
+            </label>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const CompareTreeBadges: React.FC<{ file: VobCompareFile }> = ({ file: f }) => (
   <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono">
@@ -281,6 +334,19 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
   // "that side moved on, the other didn't" case, not a creation-time gap).
   const [hideOnlyAChanged, setHideOnlyAChanged] = useState(false);
   const [hideOnlyBChanged, setHideOnlyBChanged] = useState(false);
+  // CR filter: a CR unchecked here means "pretend this CR never happened" —
+  // a file whose ONLY reason for appearing different on this side was that
+  // CR (per the user's request: simple one-to-one matching, not full
+  // re-diffing against a reconstructed older version) is dropped from the
+  // result list entirely, no server round-trip needed since crid is already
+  // in every file's a/b side from the existing compare response.
+  const [uncheckedCridsA, setUncheckedCridsA] = useState<Set<string>>(new Set());
+  const [uncheckedCridsB, setUncheckedCridsB] = useState<Set<string>>(new Set());
+  const [crDropdownOpen, setCrDropdownOpen] = useState<'a' | 'b' | null>(null);
+  // '빠른 비교' (CR-attributed files only, existing behavior) vs '코드 비교'
+  // (every file in both VOBs — see compareVobsFull's comment in
+  // diff-cache.js for why that one can take much longer).
+  const [compareMode, setCompareMode] = useState<'quick' | 'full'>('quick');
   // Tree view defaults to every folder collapsed (not auto-expanded) — the
   // whole point is letting a user skip a huge one-sided subtree (e.g.
   // "openssl" vs "OPENSSL") without it dumping dozens of entries on screen
@@ -433,6 +499,11 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     setCompareError(null);
     setCompareProgress(null);
     setResult(null);
+    // A CR id unchecked for the PREVIOUS vobA/vobB pair must not silently
+    // carry over — CR ids are global, so the same id could coincidentally
+    // reappear here and get filtered out with no indication why.
+    setUncheckedCridsA(new Set());
+    setUncheckedCridsB(new Set());
     try {
       const start = await startVobCompare(vobA, vobB, sshConfig);
       if (!start.ok) {
@@ -494,6 +565,25 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     }
   };
 
+  // CR lists for the A/B dropdowns: every distinct crid appearing on that
+  // side across all differing files, with how many files each CR accounts
+  // for (shown in the dropdown so e.g. "CR 0016126 (42)" tells the user
+  // roughly how much unchecking it will remove).
+  const cridCountsA = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of result?.files || []) {
+      if (f.a.crid) counts.set(f.a.crid, (counts.get(f.a.crid) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [result]);
+  const cridCountsB = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of result?.files || []) {
+      if (f.b.crid) counts.set(f.b.crid, (counts.get(f.b.crid) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [result]);
+
   const filteredFiles = useMemo(() => {
     if (!result) return [];
     let files = result.files;
@@ -503,10 +593,26 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     // checked; checking both narrows the list to exactly that subset.
     if (hideOnlyAChanged) files = files.filter(f => !(f.a.hasHistory && !f.b.hasHistory));
     if (hideOnlyBChanged) files = files.filter(f => !(f.b.hasHistory && !f.a.hasHistory));
+    // CR filter: drop a file only when the unchecked CR is THIS side's sole
+    // reason for appearing (simple 1:1 match per the user's request) — a
+    // file where the OTHER side also differs for its own reason, or where
+    // this side has no crid at all, is unaffected by unchecking a CR here.
+    if (uncheckedCridsA.size > 0) files = files.filter(f => !(f.a.crid && uncheckedCridsA.has(f.a.crid)));
+    if (uncheckedCridsB.size > 0) files = files.filter(f => !(f.b.crid && uncheckedCridsB.has(f.b.crid)));
     const q = fileQuery.trim().toLowerCase();
     if (!q) return files;
     return files.filter(f => f.fileName.toLowerCase().includes(q) || f.filePath.toLowerCase().includes(q));
-  }, [result, fileQuery, hideOnlyAChanged, hideOnlyBChanged]);
+  }, [result, fileQuery, hideOnlyAChanged, hideOnlyBChanged, uncheckedCridsA, uncheckedCridsB]);
+
+  const toggleCrid = (side: 'a' | 'b', crid: string) => {
+    const setFn = side === 'a' ? setUncheckedCridsA : setUncheckedCridsB;
+    setFn(prev => {
+      const next = new Set(prev);
+      if (next.has(crid)) next.delete(crid);
+      else next.add(crid);
+      return next;
+    });
+  };
 
   const compareTree = useMemo(() => buildCompareTree(filteredFiles), [filteredFiles]);
   const compareTreeRootKeys = useMemo(() => sortedChildKeys(compareTree), [compareTree]);
@@ -525,8 +631,28 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
           <GitCompareArrows className="w-4 h-4 text-mantis-400" />
           <span>VOB 비교</span>
           <span className="text-[11px] font-normal text-slate-500">
-            같은 BASE에서 분기된 두 VOB의 최종 파일 상태를 비교해 머지 누락을 찾습니다
+            {compareMode === 'quick'
+              ? '같은 BASE에서 분기된 두 VOB의 최종 파일 상태를 비교해 머지 누락을 찾습니다'
+              : 'VOB 안의 모든 파일을 대상으로 통째로 비교합니다 (CR 이력과 무관) — 파일이 많으면 수 분 이상 걸릴 수 있습니다'}
           </span>
+          <div className="flex items-center p-0.5 bg-slate-950 rounded-lg border border-slate-800 ml-auto">
+            <button
+              onClick={() => setCompareMode('quick')}
+              className={`px-3 py-1 rounded text-[11px] font-semibold transition-all cursor-pointer ${
+                compareMode === 'quick' ? 'bg-mantis-500 text-slate-950' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              빠른 비교
+            </button>
+            <button
+              onClick={() => setCompareMode('full')}
+              className={`px-3 py-1 rounded text-[11px] font-semibold transition-all cursor-pointer ${
+                compareMode === 'full' ? 'bg-mantis-500 text-slate-950' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              코드 비교
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] gap-3 items-end">
@@ -565,32 +691,38 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
           </div>
         )}
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handleCompare}
-            disabled={!vobA || !vobB || vobA === vobB || comparing || loadingVobs}
-            className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-mantis-500 hover:bg-mantis-400 text-slate-950 font-bold text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            {comparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompareArrows className="w-4 h-4" />}
-            {comparing
-              ? compareProgress && compareProgress.total > 0
-                ? `비교 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
-                : '비교 중... (대상 파일 목록 준비 중)'
-              : '비교 실행'}
-          </button>
-          <button
-            onClick={handleStopCompare}
-            disabled={!comparing}
-            title="비교 중지 (서버에 이미 전달된 일부 조회는 계속 진행될 수 있습니다)"
-            className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-          >
-            <Square className="w-3.5 h-3.5 fill-current" />
-            중지
-          </button>
-        </div>
+        {compareMode === 'quick' && (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleCompare}
+              disabled={!vobA || !vobB || vobA === vobB || comparing || loadingVobs}
+              className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-mantis-500 hover:bg-mantis-400 text-slate-950 font-bold text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {comparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompareArrows className="w-4 h-4" />}
+              {comparing
+                ? compareProgress && compareProgress.total > 0
+                  ? `비교 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
+                  : '비교 중... (대상 파일 목록 준비 중)'
+                : '비교 실행'}
+            </button>
+            <button
+              onClick={handleStopCompare}
+              disabled={!comparing}
+              title="비교 중지 (서버에 이미 전달된 일부 조회는 계속 진행될 수 있습니다)"
+              className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              중지
+            </button>
+          </div>
+        )}
         {vobA && vobA === vobB && <p className="text-[11px] text-rose-400">서로 다른 VOB를 선택하세요.</p>}
       </div>
 
+      {compareMode === 'full' ? (
+        <VobCompareFullPanel vobA={vobA} vobB={vobB} vobsReady={!!vobA && !!vobB && vobA !== vobB} sshConfig={sshConfig} />
+      ) : (
+      <>
       {/* Results */}
       <div className="relative z-0 glass-panel rounded-2xl border border-slate-800 flex-1 min-h-0 flex flex-col overflow-hidden">
         {!result && !comparing && !compareError ? (
@@ -672,6 +804,26 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
               {hideOnlyAChanged && hideOnlyBChanged && (
                 <span className="text-slate-500 font-mono">→ 양쪽 모두 수정된 파일(충돌 후보)만 표시 중</span>
               )}
+              <CrFilterDropdown
+                label={`${vobA} CR`}
+                side="a"
+                colorClass="text-rose-300 border-rose-700/50 bg-rose-900/20"
+                cridCounts={cridCountsA}
+                uncheckedCrids={uncheckedCridsA}
+                isOpen={crDropdownOpen === 'a'}
+                onToggleOpen={() => setCrDropdownOpen(crDropdownOpen === 'a' ? null : 'a')}
+                onToggleCrid={crid => toggleCrid('a', crid)}
+              />
+              <CrFilterDropdown
+                label={`${vobB} CR`}
+                side="b"
+                colorClass="text-emerald-300 border-emerald-700/50 bg-emerald-900/20"
+                cridCounts={cridCountsB}
+                uncheckedCrids={uncheckedCridsB}
+                isOpen={crDropdownOpen === 'b'}
+                onToggleOpen={() => setCrDropdownOpen(crDropdownOpen === 'b' ? null : 'b')}
+                onToggleCrid={crid => toggleCrid('b', crid)}
+              />
               <div className="flex items-center p-0.5 bg-slate-950 rounded-lg border border-slate-800 ml-auto">
                 <button
                   onClick={() => setResultViewMode('tree')}
@@ -859,6 +1011,8 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
           </div>,
           document.body
         )}
+      </>
+      )}
     </div>
   );
 };

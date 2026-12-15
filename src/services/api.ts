@@ -488,6 +488,55 @@ export async function fetchVobCompareFile(requestId: string, filePath: string): 
   return resp.data;
 }
 
+// "코드 비교": full-VOB compare across EVERY file in both VOBs (not just
+// CR-attributed ones) — see compareVobsFull's comment in diff-cache.js.
+// Same fire-and-poll shape as startVobCompare/fetchVobCompareProgress above.
+export interface VobCompareFullFile {
+  filePath: string;
+  fileName: string;
+  onlyIn?: 'a' | 'b';
+  fromCache?: boolean;
+  a: { absolutePath: string | null; size?: number; content?: string };
+  b: { absolutePath: string | null; size?: number; content?: string };
+}
+
+export async function startVobCompareFull(
+  vobA: string,
+  vobB: string,
+  sshConfig?: SSHConfig,
+  sshServers?: SSHConfig[]
+): Promise<{ ok: boolean; requestId: string }> {
+  const resp = await axios.post(`${API_BASE}/diff-cache/vobs/compare-full`, { vobA, vobB, sshConfig, sshServers });
+  return resp.data;
+}
+
+export async function fetchVobCompareFullProgress(requestId: string, signal?: AbortSignal): Promise<{
+  ok: boolean;
+  phase: 'listing' | 'comparing' | 'done';
+  done: number;
+  total: number;
+  totalFilesA?: number;
+  totalFilesB?: number;
+  files: VobCompareFullFile[];
+  filesSkipped: Array<{ filePath: string; error: string }>;
+  finished: boolean;
+  error: string | null;
+}> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/compare-full/${requestId}/progress`, { signal });
+  return resp.data;
+}
+
+export async function fetchVobCompareFullFile(requestId: string, filePath: string): Promise<{
+  ok: boolean;
+  file?: VobCompareFullFile;
+  error?: string;
+}> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/compare-full/${requestId}/file`, {
+    params: { filePath }
+  });
+  return resp.data;
+}
+
 export async function collectVobUncachedCRs(vob: string, crids: string[], targetFilePath?: string): Promise<{
   ok: boolean;
   // The server responds as soon as the request is accepted — the actual
