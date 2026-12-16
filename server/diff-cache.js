@@ -1694,10 +1694,35 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
       partiallyCachedCrids.push(cr.crid);
     }
 
-    const cachedByPath = new Map(cached.files.map(f => [f.filePath, f]));
-    const cachedFilePathSet = new Set(cached.files.map(f => f.filePath).filter(Boolean));
+    // The same element can be cached under two different filePath SHAPES —
+    // the bare "/vobs/.../filemanager.c" one fetch resolved through, and a
+    // view-qualified "/view/hyungduk_view/vobs/.../filemanager.c" another
+    // fetch (same file, same CR) resolved through — since filePath itself is
+    // cached.files' only key and nothing normalizes it before storing.
+    // Without deduping here, getVobHistory showed the SAME file/CR pair as
+    // two separate timeline entries, one of them often a much older/emptier
+    // fetch (no oldVersion/newVersion at all, from before the view-qualified
+    // form started being used) that happened to win the display instead of
+    // the real, later one — confirmed: crdb00016126/filemanager.c listed
+    // twice, one entry from a September probe with no version info, the
+    // other from a real November diff with the correct one. Keyed by
+    // normalizeVobPath so both shapes collide into the single most-recently
+    // fetched entry (ties broken by whichever happens to be looked at last,
+    // same as a plain Map.set would).
+    const dedupedFiles = new Map(); // normalizedPath -> file entry
+    for (const f of cached.files) {
+      const key = normalizeVobPath(f.filePath);
+      const existing = dedupedFiles.get(key);
+      if (!existing || new Date(f.fetchedAt || 0) >= new Date(existing.fetchedAt || 0)) {
+        dedupedFiles.set(key, f);
+      }
+    }
+    const dedupedFileList = Array.from(dedupedFiles.values());
+
+    const cachedByPath = new Map(dedupedFileList.map(f => [f.filePath, f]));
+    const cachedFilePathSet = new Set(dedupedFileList.map(f => f.filePath).filter(Boolean));
     const cachedDirPaths = new Set();
-    for (const cf of cached.files) {
+    for (const cf of dedupedFileList) {
       let parent = cf.filePath;
       let slashIdx;
       while ((slashIdx = parent?.lastIndexOf('/')) > 0) {
@@ -1707,7 +1732,7 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
     }
 
     const viewFiles = viewTag ? viewFilesByCr.get(cr.crid) : null;
-    for (const f of cached.files) {
+    for (const f of dedupedFileList) {
       if (extractVobFromPath(f.filePath) !== vobName) continue; // this CR's other files may be in a different VOB
       if (viewFiles && !viewFiles.has(normalizeVobPath(f.filePath))) continue; // file wasn't touched through viewTag
       // Skip directory elements and branch pseudo-elements completely
