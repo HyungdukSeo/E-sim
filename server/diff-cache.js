@@ -1294,6 +1294,45 @@ function extractViewTagFromLine(line) {
   return null;
 }
 
+// A checkinLog line's own comment carries the ACTUAL checkin date for that
+// specific version (e.g. "crdb00016126,dev edited, By /view/hyungduk_view,
+// 12/15/26 16:07:50, arena") as MM/DD/YY, right after the view tag. This is
+// NOT the same as the CR's dateSubmitted (when the Mantis ticket was first
+// filed) — a long-lived CR can stay open for months, accumulating checkins
+// on many different days, so using dateSubmitted for every one of its
+// versions made every version of such a CR show that CR's original filing
+// date instead of when that version was actually checked in (confirmed:
+// CR filed in September, file versions checked in through December all
+// showed "2026-09-15"). Falls back to null when the line has no view-tagged
+// comment at all (older format) so callers can fall back to dateSubmitted.
+const CHECKIN_DATE_RE = /By\s+\/view\/[a-zA-Z0-9_\-\.]+,\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/;
+
+function extractCheckinDateFromLine(line) {
+  if (!line) return null;
+  const m = CHECKIN_DATE_RE.exec(line);
+  if (!m) return null;
+  const [, mm, dd, yy] = m;
+  const year = yy.length === 2 ? `20${yy}` : yy;
+  return `${year}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
+}
+
+// Finds, within a (possibly multi-version) per-file checkinLog excerpt, the
+// one line that actually created `targetVersion` and extracts ITS checkin
+// date — vs. extractCheckinDateFromLine on the excerpt's first/last line,
+// which would grab whichever version happened to be listed there instead of
+// the one actually being displayed.
+function extractCheckinDateForVersion(fileCheckinLog, targetVersion) {
+  if (!fileCheckinLog || targetVersion === null || targetVersion === undefined) return null;
+  for (const l of fileCheckinLog.split(/\r?\n/)) {
+    const vMatch = l.match(/(_|@@)(\/[a-zA-Z0-9_\-\.\/]+)\/(\d+)/);
+    if (!vMatch) continue;
+    if (parseInt(vMatch[3], 10) !== Number(targetVersion)) continue;
+    const date = extractCheckinDateFromLine(l);
+    if (date) return date;
+  }
+  return null;
+}
+
 /**
  * Per-file view attribution for one CR: scans every checkinLog line and, for
  * each one that mentions filePath, records the view tag that line carries (if
@@ -1464,7 +1503,15 @@ export function mapFileVersionsToCRs(filePath, allCrs) {
           // (older checkinLog formats).
           viewTag: extractViewTagFromLine(l),
           reporter: cr.reporter || '',
-          dateSubmitted: cr.dateSubmitted || '',
+          // This version's OWN checkin date (parsed from this exact line)
+          // when the line has one, rather than the CR's dateSubmitted — a
+          // long-lived CR accumulates checkins across many days/months
+          // after it was first filed, so using dateSubmitted here made
+          // every version of such a CR display that CR's original filing
+          // date regardless of when it was actually checked in. Falls back
+          // to dateSubmitted only for older checkinLog lines with no
+          // per-line date.
+          dateSubmitted: extractCheckinDateFromLine(l) || cr.dateSubmitted || '',
           lastUpdated: cr.lastUpdated || '',
           submittedAt: parsedSubmittedAt
         });
@@ -1652,13 +1699,19 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
       if (f.isDirectory || isDirectoryElement(f.fileName, f.filePath, f.unifiedDiff)) continue;
       if (cachedDirPaths.has(f.filePath)) continue;
 
+      const fileCheckinLog = extractFileCheckinLog(cr.checkinLog, f.filePath);
       entries.push({
         crid: cr.crid,
         id: cr.id,
         summary: cr.cleanSummary || cr.summary || '',
         customer: cr.customer || '',
         module: cr.module || '',
-        dateSubmitted: cr.dateSubmitted || '',
+        // This file's OWN checkin date for the version actually shown here,
+        // not the CR's overall filing date — see extractCheckinDateForVersion's
+        // comment for why (a long-lived CR's dateSubmitted otherwise got
+        // stamped on every one of its checkins regardless of when each one
+        // actually happened, e.g. a December checkin showing a September date).
+        dateSubmitted: extractCheckinDateForVersion(fileCheckinLog, f.newVersion) || cr.dateSubmitted || '',
         lastUpdated: cr.lastUpdated || '',
         reporter: cr.reporter || '',
         fileName: f.fileName,
@@ -1671,7 +1724,7 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
         newVersion: f.newVersion,
         unifiedDiff: '',
         fetchedAt: f.fetchedAt,
-        checkinLog: extractFileCheckinLog(cr.checkinLog, f.filePath)
+        checkinLog: fileCheckinLog
       });
     }
 
