@@ -864,6 +864,7 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
   // client-side against the already-fetched history (no server round-trip).
   const [uncheckedCrids, setUncheckedCrids] = useState<Set<string>>(new Set());
   const [crFilterOpen, setCrFilterOpen] = useState(false);
+  const [crFilterQuery, setCrFilterQuery] = useState('');
   // Date-range filter — opt-in via its own checkbox (unchecked = inactive,
   // every entry passes regardless of date) rather than always-on, since a
   // VOB's full history is exactly what this view normally shows; defaults
@@ -1037,6 +1038,30 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
     });
   };
 
+  const filteredCridCounts = useMemo(() => {
+    const q = crFilterQuery.trim().toLowerCase();
+    if (!q) return cridCounts;
+    return cridCounts.filter(([crid]) => crid.toLowerCase().includes(q));
+  }, [cridCounts, crFilterQuery]);
+
+  // Uncheck/check only the CRs currently visible under the search above, so
+  // "전체 해제" on a filtered list doesn't silently also hide CRs the user
+  // can't even see right now.
+  const uncheckAllFilteredCrids = () => {
+    setUncheckedCrids(prev => {
+      const next = new Set(prev);
+      for (const [crid] of filteredCridCounts) next.add(crid);
+      return next;
+    });
+  };
+  const checkAllFilteredCrids = () => {
+    setUncheckedCrids(prev => {
+      const next = new Set(prev);
+      for (const [crid] of filteredCridCounts) next.delete(crid);
+      return next;
+    });
+  };
+
   const filteredEntries = useMemo(() => {
     if (!history) return [];
     // Completely exclude ClearCase directory elements and branch pseudo-elements from timeline list
@@ -1194,24 +1219,51 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
                       </button>
                       {crFilterOpen && (
                         <div
-                          className="absolute left-0 top-full mt-1 z-50 w-64 max-h-80 overflow-y-auto bg-slate-900 border border-slate-700 rounded-lg shadow-xl p-1.5 space-y-0.5"
+                          className="absolute left-0 top-full mt-1 z-50 w-64 bg-slate-900 border border-slate-700 rounded-lg shadow-xl p-1.5 flex flex-col"
                           onMouseLeave={() => setCrFilterOpen(false)}
                         >
-                          {cridCounts.map(([crid, count]) => (
-                            <label
-                              key={crid}
-                              className="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-800 cursor-pointer select-none text-[11px] text-slate-200"
+                          <input
+                            type="text"
+                            value={crFilterQuery}
+                            onChange={e => setCrFilterQuery(e.target.value)}
+                            placeholder="CR 번호 검색..."
+                            autoFocus
+                            className="w-full px-2 py-1 mb-1 bg-slate-950 text-slate-200 rounded border border-slate-800 text-[11px] font-mono outline-none focus:border-mantis-500/50"
+                          />
+                          <div className="flex items-center gap-1 mb-1">
+                            <button
+                              onClick={checkAllFilteredCrids}
+                              className="flex-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-mono"
                             >
-                              <input
-                                type="checkbox"
-                                checked={!uncheckedCrids.has(crid)}
-                                onChange={() => toggleCrid(crid)}
-                                className="accent-mantis-500 cursor-pointer"
-                              />
-                              <span className="font-mono flex-1 truncate">CR #{crid}</span>
-                              <span className="font-mono text-slate-500">{count}</span>
-                            </label>
-                          ))}
+                              전체 선택
+                            </button>
+                            <button
+                              onClick={uncheckAllFilteredCrids}
+                              className="flex-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-mono"
+                            >
+                              전체 해제
+                            </button>
+                          </div>
+                          <div className="max-h-72 overflow-y-auto space-y-0.5">
+                            {filteredCridCounts.length === 0 && (
+                              <div className="px-2 py-2 text-center text-slate-500 text-[11px]">일치하는 CR 없음</div>
+                            )}
+                            {filteredCridCounts.map(([crid, count]) => (
+                              <label
+                                key={crid}
+                                className="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-800 cursor-pointer select-none text-[11px] text-slate-200"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={!uncheckedCrids.has(crid)}
+                                  onChange={() => toggleCrid(crid)}
+                                  className="accent-mantis-500 cursor-pointer"
+                                />
+                                <span className="font-mono flex-1 truncate">CR #{crid}</span>
+                                <span className="font-mono text-slate-500">{count}</span>
+                              </label>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>
