@@ -19,6 +19,7 @@ import {
   Download,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Layers,
   History,
   GitCommit,
@@ -857,6 +858,27 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
   const [isRelatedCrsOpen, setIsRelatedCrsOpen] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
+  // CR checklist filter — unlike the "관련 CR N건" card-popup button above
+  // (kept as-is, just a browsing/reference view), unchecking a CR here
+  // immediately narrows the timeline list below to exclude its entries,
+  // client-side against the already-fetched history (no server round-trip).
+  const [uncheckedCrids, setUncheckedCrids] = useState<Set<string>>(new Set());
+  const [crFilterOpen, setCrFilterOpen] = useState(false);
+  // Date-range filter — opt-in via its own checkbox (unchecked = inactive,
+  // every entry passes regardless of date) rather than always-on, since a
+  // VOB's full history is exactly what this view normally shows; defaults
+  // to today..today per the user's own request, not an all-time range,
+  // so turning it on narrows down to "today's changes" immediately rather
+  // than showing everything until the user picks dates.
+  const [dateFilterEnabled, setDateFilterEnabled] = useState(false);
+  const todayStr = useMemo(() => {
+    const d = new Date();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }, []);
+  const [dateFrom, setDateFrom] = useState(todayStr);
+  const [dateTo, setDateTo] = useState(todayStr);
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
   const [isCollecting, setIsCollecting] = useState(false);
   const [collectMessage, setCollectMessage] = useState<string | null>(null);
@@ -958,6 +980,9 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
   const handleSelectVob = (vob: string) => {
     setSelectedVob(vob);
     setHistory(null);
+    // A CR unchecked for the PREVIOUS VOB must not silently carry over —
+    // crids are global, so the same id could coincidentally reappear here.
+    setUncheckedCrids(new Set());
     loadHistory(vob);
   };
 
@@ -989,21 +1014,58 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
     }
   };
 
+  // Distinct CRs appearing in this VOB's timeline, with how many entries
+  // (files) each accounts for — backs the CR checklist filter's dropdown so
+  // unchecking one reads as "exclude every change this CR made" rather than
+  // the user having to know crids up front.
+  const cridCounts = useMemo(() => {
+    if (!history) return [];
+    const counts = new Map<string, number>();
+    for (const e of history.entries || []) {
+      if (e.isDirectory || isDirectoryElement(e.fileName, e.filePath, e.unifiedDiff)) continue;
+      counts.set(e.crid, (counts.get(e.crid) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [history]);
+
+  const toggleCrid = (crid: string) => {
+    setUncheckedCrids(prev => {
+      const next = new Set(prev);
+      if (next.has(crid)) next.delete(crid);
+      else next.add(crid);
+      return next;
+    });
+  };
+
   const filteredEntries = useMemo(() => {
     if (!history) return [];
     // Completely exclude ClearCase directory elements and branch pseudo-elements from timeline list
-    const nonDirEntries = (history.entries || []).filter(
+    let entries = (history.entries || []).filter(
       e => !e.isDirectory && !isDirectoryElement(e.fileName, e.filePath, e.unifiedDiff)
     );
+    if (uncheckedCrids.size > 0) {
+      entries = entries.filter(e => !uncheckedCrids.has(e.crid));
+    }
+    if (dateFilterEnabled) {
+      // dateSubmitted/lastUpdated are plain "YYYY-MM-DD" (or that prefix
+      // followed by a time) strings, so a lexicographic compare against
+      // the "YYYY-MM-DD" range bounds is equivalent to a real date compare
+      // without needing to parse either side into a Date.
+      entries = entries.filter(e => {
+        const d = (e.dateSubmitted || e.lastUpdated || '').slice(0, 10);
+        if (!d) return false;
+        return d >= dateFrom && d <= dateTo;
+      });
+    }
     const q = fileQuery.trim().toLowerCase();
-    if (!q) return nonDirEntries;
-    return nonDirEntries.filter(
+    if (!q) return entries;
+    return entries.filter(
       e =>
         e.fileName.toLowerCase().includes(q) ||
         e.crid.toLowerCase().includes(q) ||
         e.summary.toLowerCase().includes(q)
     );
-  }, [history, fileQuery]);
+  }, [history, fileQuery, uncheckedCrids, dateFilterEnabled, dateFrom, dateTo]);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[340px_1fr] gap-4 h-[calc(100vh-180px)]">
@@ -1112,6 +1174,75 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
                     placeholder="파일명, CR 번호, 제목으로 필터..."
                     className="w-full pl-8 pr-3 py-1.5 bg-slate-950 text-slate-200 rounded-xl border border-slate-800 text-xs font-mono outline-none focus:border-mantis-500/50"
                   />
+                </div>
+              )}
+
+              {history && history.entries.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  {cridCounts.length > 0 && (
+                    <div className="relative">
+                      <button
+                        onClick={() => setCrFilterOpen(o => !o)}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-mono cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-mantis-400" />
+                        CR 필터
+                        {uncheckedCrids.size > 0 && (
+                          <span className="px-1 rounded bg-slate-950/60 text-[10px]">{uncheckedCrids.size}개 제외됨</span>
+                        )}
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                      {crFilterOpen && (
+                        <div
+                          className="absolute left-0 top-full mt-1 z-50 w-64 max-h-80 overflow-y-auto bg-slate-900 border border-slate-700 rounded-lg shadow-xl p-1.5 space-y-0.5"
+                          onMouseLeave={() => setCrFilterOpen(false)}
+                        >
+                          {cridCounts.map(([crid, count]) => (
+                            <label
+                              key={crid}
+                              className="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-800 cursor-pointer select-none text-[11px] text-slate-200"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={!uncheckedCrids.has(crid)}
+                                onChange={() => toggleCrid(crid)}
+                                className="accent-mantis-500 cursor-pointer"
+                              />
+                              <span className="font-mono flex-1 truncate">CR #{crid}</span>
+                              <span className="font-mono text-slate-500">{count}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <label className="flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-700 bg-slate-900 text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={dateFilterEnabled}
+                      onChange={e => setDateFilterEnabled(e.target.checked)}
+                      className="accent-mantis-500 cursor-pointer"
+                    />
+                    날짜 필터
+                  </label>
+                  {dateFilterEnabled && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="date"
+                        value={dateFrom}
+                        onChange={e => setDateFrom(e.target.value)}
+                        className="px-2 py-1 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-[11px] font-mono outline-none focus:border-mantis-500/50"
+                      />
+                      <span className="text-slate-500">~</span>
+                      <input
+                        type="date"
+                        value={dateTo}
+                        onChange={e => setDateTo(e.target.value)}
+                        className="px-2 py-1 bg-slate-950 text-slate-200 rounded-lg border border-slate-800 text-[11px] font-mono outline-none focus:border-mantis-500/50"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>

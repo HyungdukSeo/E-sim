@@ -1215,6 +1215,34 @@ function deleteCompareJobFile(requestId) {
   try { fs.unlinkSync(compareJobFilePath(requestId)); } catch (e) {}
 }
 
+// Schedules a job's Map entry + disk file for cleanup once, regardless of
+// whether /progress ever gets polled again after it finishes. Relying on the
+// *next* /progress call to arm this (as the route below still also does, for
+// the common case) silently never fires if the client never polls again —
+// window closed, tab navigated away, app backgrounded right as the job
+// finished — which is exactly how both vobCompareJobs/vobCompareFullJobs and
+// their multi-hundred-MB disk files used to accumulate for the life of the
+// process. Calling this from the job's own .then()/.catch() guarantees it
+// runs even with zero further client interaction.
+function scheduleCompareJobCleanup(jobsMap, requestId, job) {
+  if (job.cleanupScheduled) return;
+  job.cleanupScheduled = true;
+  setTimeout(() => {
+    jobsMap.delete(requestId);
+    deleteCompareJobFile(requestId);
+  }, 600000).unref();
+}
+
+// Startup sweep: a job file left on disk from a previous run (killed mid-job,
+// crashed before this process's own in-memory Map/timers existed) would
+// otherwise sit there forever since nothing references its requestId anymore
+// to ever schedule its cleanup.
+try {
+  for (const name of fs.readdirSync(VOB_COMPARE_JOBS_DIR)) {
+    try { fs.unlinkSync(path.join(VOB_COMPARE_JOBS_DIR, name)); } catch (e) {}
+  }
+} catch (e) {}
+
 // Compare two VOBs branched from the same (or any) BASE: fetches each side's
 // live current content (over SSH) for every file either side's CR history
 // ever touched, and returns only the files that actually differ. One SSH
@@ -1259,10 +1287,12 @@ app.post('/api/diff-cache/vobs/compare', async (req, res) => {
         // final sorted order replaces the as-found append-only accumulation above
         writeFinalCompareJobFiles(requestId, result.files, result.filesSkipped);
         job.finished = true;
+        scheduleCompareJobCleanup(vobCompareJobs, requestId, job);
       })
       .catch(err => {
         job.error = err.message;
         job.finished = true;
+        scheduleCompareJobCleanup(vobCompareJobs, requestId, job);
       });
 
     res.json({ ok: true, requestId });
@@ -1314,12 +1344,8 @@ app.get('/api/diff-cache/vobs/compare/:requestId/progress', async (req, res) => 
   // "keep the lite content-less selection"). Safe to keep this long now that
   // the file list lives on disk (see VOB_COMPARE_JOBS_DIR above) rather than
   // sitting in memory for the whole window.
-  if (job.finished && !job.cleanupScheduled) {
-    job.cleanupScheduled = true;
-    setTimeout(() => {
-      vobCompareJobs.delete(req.params.requestId);
-      deleteCompareJobFile(req.params.requestId);
-    }, 600000);
+  if (job.finished) {
+    scheduleCompareJobCleanup(vobCompareJobs, req.params.requestId, job);
   }
 });
 
@@ -1380,10 +1406,12 @@ app.post('/api/diff-cache/vobs/compare-full', async (req, res) => {
         job.totalFilesA = result.totalFilesA;
         job.totalFilesB = result.totalFilesB;
         job.finished = true;
+        scheduleCompareJobCleanup(vobCompareFullJobs, requestId, job);
       })
       .catch(err => {
         job.error = err.message;
         job.finished = true;
+        scheduleCompareJobCleanup(vobCompareFullJobs, requestId, job);
       });
 
     res.json({ ok: true, requestId });
@@ -1417,12 +1445,8 @@ app.get('/api/diff-cache/vobs/compare-full/:requestId/progress', async (req, res
   // See the matching comment on /vobs/compare/:requestId/progress above —
   // same reasoning, longer window, safe now that the file list lives on
   // disk rather than staying resident in memory for the whole window.
-  if (job.finished && !job.cleanupScheduled) {
-    job.cleanupScheduled = true;
-    setTimeout(() => {
-      vobCompareFullJobs.delete(req.params.requestId);
-      deleteCompareJobFile(req.params.requestId);
-    }, 600000);
+  if (job.finished) {
+    scheduleCompareJobCleanup(vobCompareFullJobs, req.params.requestId, job);
   }
 });
 
