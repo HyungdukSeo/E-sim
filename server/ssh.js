@@ -96,6 +96,19 @@ export function findCheckinLogEntry(checkinLog, filePath) {
   const lines = checkinLog.split(/\r?\n/);
   const baseFileName = filePath.split('/').pop() || filePath;
   const cleanReqPath = filePath.replace(/(_|@@)\/.*$/, '');
+  // Strip a "/view/<tag>" prefix before building the exact-match regex below
+  // — the SAME file's checkins land in checkinLog with the view prefix
+  // present on some lines and absent on others (confirmed: filemanager.c's
+  // own history has both "/vobs/.../filemanager.c_/main/21,..." and
+  // "/view/hyungduk_view/vobs/.../filemanager.c_/main/10,..." lines for the
+  // literal same element). Requiring filePath's own view prefix (when it
+  // had one) meant only the handful of lines that happened to carry that
+  // exact prefix ever scored as an "exact" match; every other, often NEWER,
+  // version of the same file fell to the lower-priority VOB-key fallback
+  // below and could never win once a higher-scoring match had been seen —
+  // this is what made findCheckinLogEntry return version 10 as "latest" for
+  // a file whose checkinLog actually went up to version 21.
+  const normalizedReqPath = cleanReqPath.replace(/^\/view\/[a-zA-Z0-9_\-\.]+(?=\/vobs\/)/, '');
   const reqVobKey = extractVobKey(filePath);
   // A checkin line for exactly cleanReqPath always has it immediately
   // followed by its element-suffix marker ("_" or "@@"), e.g.
@@ -108,7 +121,9 @@ export function findCheckinLogEntry(checkinLog, filePath) {
   // 비교 showed a C source file's text where a directory ("UEnc") was
   // expected). Anchoring the match to the suffix marker rejects those
   // nested-file lines while still matching the real line for this exact path.
-  const exactPathRe = new RegExp(`${cleanReqPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|@@)/`);
+  // An optional "/view/<any tag>" prefix on the LINE side (not just the
+  // request side) lets either shape of the same element's own lines match.
+  const exactPathRe = new RegExp(`(?:/view/[a-zA-Z0-9_\\-\\.]+)?${normalizedReqPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|@@)/`);
 
   let bestMatch = null;
   let bestScore = -1; // 3: exact full path, 2: same VOB key + baseFileName, 1: baseFileName only (if relative)
