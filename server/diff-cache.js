@@ -839,50 +839,63 @@ export async function fetchAndCacheCRDiff(cr, sshConfig, maxFiles = Infinity, fo
   }
 
   if (cached && cached.files && cached.files.length > 0 && !forceRefresh) {
-    // Check if CR was modified in Mantis after cachedAt — if so, every file
-    // needs a fresh look since we can't tell which ones actually changed.
+    // Smart incremental update: ClearCase version diffs are immutable, so the
+    // only thing that can make an already-"success" cached file stale is a
+    // NEW checkin landing on it after it was cached (same file, same CR,
+    // more versions appended to checkinLog since). Comparing checkinLog text
+    // is cheap (one string compare) and catches that regardless of whether
+    // cr.lastUpdated/cached.cachedAt were ever touched — gating this on
+    // "Mantis ticket's lastUpdated moved" (as this used to) missed the exact
+    // case that matters: a file re-checked in with no Mantis-side ticket
+    // edit at all (confirmed: crdb00016126/filemanager.c kept checking in
+    // for months after its cache entry was written, lastUpdated never
+    // reflected that, so the stale v10 cache silently never got picked up
+    // for re-fetch no matter how many times "재수집" ran).
+    // If checkinLog is unchanged character-for-character, NO files changed
+    // in ClearCase at all — skip the per-file scan below entirely. Only when
+    // it differs is there any need to find out WHICH files' versions moved,
+    // and even then only those specific files are invalidated — every other
+    // already-cached file is still reused as-is, keeping this the cheapest
+    // "did anything actually change" check available short of re-fetching.
+    const currentCheckinLog = (cr.checkinLog || '').trim();
+    const cachedCheckinLog = (cached.checkinLog || '').trim();
+    if (cachedCheckinLog && currentCheckinLog && cachedCheckinLog !== currentCheckinLog) {
+      let invalidatedCount = 0;
+      for (const [filePath, cachedFile] of alreadyCachedByPath.entries()) {
+        const logEntry = findCheckinLogEntry(currentCheckinLog, filePath);
+        if (logEntry) {
+          let parsedVer = String(cachedFile.newVersion || cachedFile.currVersion || '').trim();
+          if (!parsedVer && cachedFile.unifiedDiff) {
+            const diffHeaderMatch = cachedFile.unifiedDiff.match(/\+\+\+ [^\t\n]+@@([^\t\n\r]+)/);
+            if (diffHeaderMatch) parsedVer = diffHeaderMatch[1].trim();
+          }
+
+          const matchesVersion = parsedVer && (
+            parsedVer.endsWith(`/${logEntry.verNum}`) ||
+            parsedVer === String(logEntry.verNum) ||
+            parsedVer.endsWith(`/${logEntry.branchPath}/${logEntry.verNum}`) ||
+            parsedVer.includes(`/${logEntry.verNum}`)
+          );
+
+          if (!matchesVersion && parsedVer) {
+            alreadyCachedByPath.delete(filePath);
+            invalidatedCount++;
+          }
+        }
+      }
+      console.log(`[DiffCache] CR #${crid} checkinLog changed since last cache. Retained ${alreadyCachedByPath.size} unchanged files, re-fetching ${invalidatedCount} modified/new files.`);
+    }
+
+    // Still also refresh Mantis-side metadata (summary/module/etc.) whenever
+    // the ticket itself was edited there, independent of whether any file
+    // needed re-fetching above — a pure metadata edit with no new checkins
+    // otherwise never got its cached copy updated at all.
     let modifiedInMantis = false;
     if (cr.lastUpdated && cached.cachedAt) {
       const crTime = new Date(cr.lastUpdated).getTime();
       const cacheTime = new Date(cached.cachedAt).getTime();
       if (!isNaN(crTime) && !isNaN(cacheTime) && crTime > cacheTime) {
         modifiedInMantis = true;
-      }
-    }
-    if (modifiedInMantis) {
-      // Smart incremental update: ClearCase version diffs are immutable.
-      // If checkinLog has not changed, NO files were changed in ClearCase (only Mantis ticket info changed).
-      // If checkinLog changed, only invalidate files whose version number actually changed!
-      const currentCheckinLog = (cr.checkinLog || '').trim();
-      const cachedCheckinLog = (cached.checkinLog || '').trim();
-
-      if (cachedCheckinLog && currentCheckinLog && cachedCheckinLog === currentCheckinLog) {
-        console.log(`[DiffCache] CR #${crid} Mantis metadata was updated, but checkinLog is unchanged. Reusing all ${alreadyCachedByPath.size} cached file diffs.`);
-      } else {
-        let invalidatedCount = 0;
-        for (const [filePath, cachedFile] of alreadyCachedByPath.entries()) {
-          const logEntry = findCheckinLogEntry(currentCheckinLog, filePath);
-          if (logEntry) {
-            let parsedVer = String(cachedFile.newVersion || cachedFile.currVersion || '').trim();
-            if (!parsedVer && cachedFile.unifiedDiff) {
-              const diffHeaderMatch = cachedFile.unifiedDiff.match(/\+\+\+ [^\t\n]+@@([^\t\n\r]+)/);
-              if (diffHeaderMatch) parsedVer = diffHeaderMatch[1].trim();
-            }
-
-            const matchesVersion = parsedVer && (
-              parsedVer.endsWith(`/${logEntry.verNum}`) || 
-              parsedVer === String(logEntry.verNum) || 
-              parsedVer.endsWith(`/${logEntry.branchPath}/${logEntry.verNum}`) ||
-              parsedVer.includes(`/${logEntry.verNum}`)
-            );
-
-            if (!matchesVersion && parsedVer) {
-              alreadyCachedByPath.delete(filePath);
-              invalidatedCount++;
-            }
-          }
-        }
-        console.log(`[DiffCache] CR #${crid} modified in Mantis. Retained ${alreadyCachedByPath.size} unchanged files, re-fetching ${invalidatedCount} modified/new files.`);
       }
     }
 
