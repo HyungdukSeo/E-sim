@@ -13,7 +13,8 @@ import {
   GitBranch,
   Network,
   Eye,
-  GitCompareArrows
+  GitCompareArrows,
+  Users
 } from 'lucide-react';
 import { SyncMeta, ActiveTab } from '../types/cr';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -30,6 +31,10 @@ interface HeaderProps {
   onOpenAI: () => void;
   bookmarkedCount: number;
   mantisUrl: string;
+  // Count of currently-open tabs/windows across everyone pointed at this
+  // shared server (see usePresence.ts) — null until the first poll resolves,
+  // so the badge doesn't flash "0" for a moment on load.
+  onlineCount: number | null;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -43,7 +48,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenSettings,
   onOpenAI,
   bookmarkedCount,
-  mantisUrl
+  mantisUrl,
+  onlineCount
 }) => {
   // Format last sync time nicely
   const formattedSyncTime = meta.lastSyncTime
@@ -88,6 +94,18 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
                 <span>동기화: {formattedSyncTime}</span>
               </span>
+              {onlineCount !== null && (
+                <>
+                  <span className="text-slate-600">•</span>
+                  <span
+                    className="flex items-center gap-1"
+                    title="현재 이 서버에 접속 중인 창/탭 수"
+                  >
+                    <Users className="w-3.5 h-3.5 text-sky-400" />
+                    <span className="font-semibold text-slate-200">{onlineCount.toLocaleString()}</span>명 접속 중
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>

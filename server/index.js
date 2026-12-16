@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import compression from 'compression';
 import fs from 'fs';
+import readline from 'readline';
 import path from 'path';
 import os from 'os';
 import axios from 'axios';
@@ -270,6 +271,41 @@ app.post('/api/settings', (req, res) => {
     console.error('[Save Settings Error]', err.message);
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+// Presence: this server is shared over the LAN (multiple people point their
+// browser/app at the same host:port), so "현재 접속자 수" means distinct
+// open browser tabs/windows across everyone hitting this server right now —
+// counted by last-heartbeat-seen rather than by open socket, since each
+// client is a plain HTTP polling app with no persistent connection to count.
+// Tracked in memory only (a restart naturally resets it to 0, which is
+// correct — every real client will re-heartbeat within PRESENCE_STALE_MS
+// anyway) rather than on disk: this is ephemeral "who's here right now"
+// state, not anything that needs to survive a restart.
+const presenceSessions = new Map(); // sessionId -> lastSeenAtMs
+const PRESENCE_STALE_MS = 30000; // a tab counts as "still here" for 30s after its last heartbeat
+const PRESENCE_HEARTBEAT_INTERVAL_MS = 15000; // client sends one this often — see src/hooks/usePresence.ts
+
+app.post('/api/presence/heartbeat', (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') {
+    return res.status(400).json({ ok: false, error: 'sessionId가 필요합니다.' });
+  }
+  presenceSessions.set(sessionId, Date.now());
+  res.json({ ok: true });
+});
+
+app.get('/api/presence/count', (req, res) => {
+  const now = Date.now();
+  let count = 0;
+  for (const [sessionId, lastSeenAt] of presenceSessions.entries()) {
+    if (now - lastSeenAt > PRESENCE_STALE_MS) {
+      presenceSessions.delete(sessionId); // opportunistic cleanup while we're already iterating
+    } else {
+      count++;
+    }
+  }
+  res.json({ ok: true, count });
 });
 
 // 2. Get All CRs
@@ -991,6 +1027,133 @@ app.get('/api/diff-cache/views/:view/vobs', (req, res) => {
   }
 });
 
+// Compare jobs (both /vobs/compare and /vobs/compare-full below) used to
+// keep their entire `files` array — lite (content-stripped) while running,
+// but EVERY differing file's full metadata, and briefly full content too
+// once a user opened it — sitting in a plain in-memory Map for up to their
+// whole 10-minute grace window. A full-VOB 코드 비교 can turn up thousands
+// of differing files, and the /file route used to mutate a file's content
+// directly onto the in-memory object (so it stayed there for the rest of
+// the grace window too) — confirmed: this is what was driving the
+// unexplained whole-process restarts (OOM, no uncaughtException/
+// unhandledRejection logged — the process was killed before JS ever got a
+// chance to handle it) users hit repeatedly comparing large VOBs. Moving
+// the array to one JSON file per job on disk (read back only for the one
+// response that needs it, never held resident) removes the memory
+// pressure entirely, at the cost of a disk read per /progress poll and
+// per /file lookup — cheap relative to the SSH round-trips those routes
+// already do.
+const VOB_COMPARE_JOBS_DIR = path.join(DATA_DIR, 'vob_compare_jobs');
+if (!fs.existsSync(VOB_COMPARE_JOBS_DIR)) {
+  try { fs.mkdirSync(VOB_COMPARE_JOBS_DIR, { recursive: true }); } catch (e) {}
+}
+
+function compareJobFilePath(requestId) {
+  const safeId = String(requestId).replace(/[^a-zA-Z0-9_\-]/g, '');
+  return path.join(VOB_COMPARE_JOBS_DIR, `${safeId}.json`);
+}
+
+// Appends only the NEW files from this batch as one JSON-Lines record
+// rather than rewriting the whole accumulated file list on every progress
+// tick — a full-VOB compare can call this hundreds of times as it finds
+// thousands of files, and re-serializing+rewriting everything found so far
+// on every single tick would make total disk I/O grow quadratically with
+// result size. Append is O(new files) per call, O(total files) overall.
+function appendCompareJobFiles(requestId, newFiles) {
+  if (!newFiles || newFiles.length === 0) return;
+  try {
+    const lines = newFiles.map(f => JSON.stringify(f)).join('\n') + '\n';
+    fs.appendFileSync(compareJobFilePath(requestId), lines);
+  } catch (e) {
+    console.warn('[VobCompareJob] Failed to append job file to disk:', e.message);
+  }
+}
+
+// Replaces the job file with its FINAL state once the compare is done —
+// the result's own file order/filtering can differ from the as-found
+// append order above (e.g. final sort, filesSkipped only known at the end).
+function writeFinalCompareJobFiles(requestId, files, filesSkipped) {
+  try {
+    const lines = files.map(f => JSON.stringify({ ...f, __skipped: undefined })).join('\n');
+    const skippedLine = filesSkipped && filesSkipped.length
+      ? '\n' + JSON.stringify({ __skippedList: filesSkipped })
+      : '';
+    fs.writeFileSync(compareJobFilePath(requestId), lines + skippedLine);
+  } catch (e) {
+    console.warn('[VobCompareJob] Failed to write final job file to disk:', e.message);
+  }
+}
+
+// Reads the job file line-by-line via a stream rather than fs.readFileSync
+// — a full-VOB compare's accumulated file list (content+base64 for every
+// differing file) can land well past 512MB on disk, past what Node's
+// readFileSync can even materialize as one string (ERR_STRING_TOO_LONG,
+// confirmed against a real 768MB/429-file job: readFileSync threw, and the
+// try/catch around it silently returned an EMPTY file list rather than
+// surfacing that — which is what made /progress report "0 files" for a
+// comparison that very much had results, right before the route started
+// 404ing entirely once the job's state in the small in-memory Map outlived
+// an unrelated server restart). `mapLine`, when given, transforms (and may
+// shrink) each parsed record as it's read — /progress uses it to strip
+// content/base64 immediately per-line instead of holding every file's full
+// content in memory just to discard it a moment later.
+async function readCompareJobFiles(requestId, mapLine) {
+  const files = [];
+  let filesSkipped = [];
+  try {
+    const stream = fs.createReadStream(compareJobFilePath(requestId), { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch (e) {
+        continue; // a torn/partial last line from a concurrent append — skip it
+      }
+      if (parsed.__skippedList) {
+        filesSkipped = parsed.__skippedList;
+      } else {
+        files.push(mapLine ? mapLine(parsed) : parsed);
+      }
+    }
+  } catch (e) {
+    // File missing/unreadable — same "nothing found yet" result the caller
+    // already handles for a job that hasn't produced any files yet.
+  }
+  return { files, filesSkipped };
+}
+
+// Finds exactly one file's record by streaming the job file rather than
+// reading (and fully parsing) the whole thing just to throw away everything
+// but one entry — matters even more here since the /file route runs for
+// EVERY file the user opens, not once per poll like /progress.
+async function findCompareJobFile(requestId, filePath) {
+  try {
+    const stream = fs.createReadStream(compareJobFilePath(requestId), { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch (e) {
+        continue;
+      }
+      if (!parsed.__skippedList && parsed.filePath === filePath) {
+        rl.close();
+        stream.destroy();
+        return parsed;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function deleteCompareJobFile(requestId) {
+  try { fs.unlinkSync(compareJobFilePath(requestId)); } catch (e) {}
+}
+
 // Compare two VOBs branched from the same (or any) BASE: fetches each side's
 // live current content (over SSH) for every file either side's CR history
 // ever touched, and returns only the files that actually differ. One SSH
@@ -1001,10 +1164,13 @@ app.get('/api/diff-cache/views/:view/vobs', (req, res) => {
 // reports how far it's gotten (done/total) plus every differing file found
 // SO FAR, so the UI can render results incrementally instead of staring at
 // a spinner with zero feedback until the entire comparison finishes.
-// vobCompareJobs entries are deleted lazily (see the route below) rather
-// than on a timer — this is a low-traffic, single-operator-at-a-time tool,
-// so an unbounded-but-small Map of recent jobs is not a real memory concern.
-const vobCompareJobs = new Map(); // requestId -> { done, total, files: [], filesSkipped: [], finished, error }
+// vobCompareJobs itself now holds only small per-job STATE (counts, flags,
+// servers) — see VOB_COMPARE_JOBS_DIR above for where the actual file list
+// lives. Entries are deleted lazily (see the route below) rather than on a
+// timer — this is a low-traffic, single-operator-at-a-time tool, so an
+// unbounded-but-small Map of recent job STATES (not their file lists) is
+// not a real memory concern.
+const vobCompareJobs = new Map(); // requestId -> { done, total, filesSkipped: [], finished, error }
 
 app.post('/api/diff-cache/vobs/compare', async (req, res) => {
   try {
@@ -1016,21 +1182,21 @@ app.post('/api/diff-cache/vobs/compare', async (req, res) => {
     const { crs } = getLocalDatabase();
 
     const requestId = `vobcmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const job = { done: 0, total: 0, files: [], filesSkipped: [], finished: false, error: null };
+    const job = { done: 0, total: 0, finished: false, error: null };
     vobCompareJobs.set(requestId, job);
 
     compareVobs(vobA, vobB, crs, servers, {
       onProgress: ({ done, total, newFiles }) => {
         job.done = done;
         job.total = total;
-        job.files.push(...newFiles);
+        appendCompareJobFiles(requestId, newFiles);
       }
     })
       .then(result => {
         job.done = result.totalCompared;
         job.total = result.totalCompared;
-        job.files = result.files; // final sorted order replaces the as-found accumulation above
-        job.filesSkipped = result.filesSkipped;
+        // final sorted order replaces the as-found append-only accumulation above
+        writeFinalCompareJobFiles(requestId, result.files, result.filesSkipped);
         job.finished = true;
       })
       .catch(err => {
@@ -1059,28 +1225,40 @@ function toLiteCompareFile(f) {
   return { ...f, a: stripSide(f.a), b: stripSide(f.b) };
 }
 
-app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
+app.get('/api/diff-cache/vobs/compare/:requestId/progress', async (req, res) => {
   const job = vobCompareJobs.get(req.params.requestId);
   if (!job) {
     return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
   }
+  // toLiteCompareFile passed as mapLine so content/base64 are dropped per
+  // line as the file streams in, never held in memory for every file at once.
+  const { files, filesSkipped } = await readCompareJobFiles(req.params.requestId, toLiteCompareFile);
   res.json({
     ok: true,
     done: job.done,
     total: job.total,
-    files: job.files.map(toLiteCompareFile),
-    filesSkipped: job.filesSkipped,
+    files,
+    filesSkipped,
     finished: job.finished,
     error: job.error
   });
-  // Free finished jobs a few seconds after their terminal state was first
-  // observed rather than on this very response — an immediate delete would
-  // 404 a legitimate retry of the client's last poll (lost response, a
-  // second tab open on the same comparison, etc.). A short grace window
-  // costs nothing for a low-traffic, single-operator tool like this.
+  // Free finished jobs a while after their terminal state was first observed
+  // rather than on this very response — an immediate delete would 404 a
+  // legitimate retry of the client's last poll (lost response, a second tab
+  // open on the same comparison, etc.). 10 minutes (not the original 30s)
+  // because the user browses a long result list and opens files one at a
+  // time — a too-short window meant clicking a file well after the compare
+  // finished silently returned an empty diff with no indication why (the
+  // /file route 404s, which VobCompareView's handleSelectFile swallows into
+  // "keep the lite content-less selection"). Safe to keep this long now that
+  // the file list lives on disk (see VOB_COMPARE_JOBS_DIR above) rather than
+  // sitting in memory for the whole window.
   if (job.finished && !job.cleanupScheduled) {
     job.cleanupScheduled = true;
-    setTimeout(() => vobCompareJobs.delete(req.params.requestId), 30000);
+    setTimeout(() => {
+      vobCompareJobs.delete(req.params.requestId);
+      deleteCompareJobFile(req.params.requestId);
+    }, 600000);
   }
 });
 
@@ -1088,13 +1266,13 @@ app.get('/api/diff-cache/vobs/compare/:requestId/progress', (req, res) => {
 // file, fetched on demand when the user opens it in the diff viewer — kept
 // out of /progress so that route never has to re-serialize every file's
 // full content on every poll (see toLiteCompareFile above).
-app.get('/api/diff-cache/vobs/compare/:requestId/file', (req, res) => {
+app.get('/api/diff-cache/vobs/compare/:requestId/file', async (req, res) => {
   const job = vobCompareJobs.get(req.params.requestId);
   if (!job) {
     return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
   }
   const { filePath } = req.query;
-  const file = job.files.find(f => f.filePath === filePath);
+  const file = await findCompareJobFile(req.params.requestId, filePath);
   if (!file) {
     return res.status(404).json({ ok: false, error: '해당 파일을 찾을 수 없습니다.' });
   }
@@ -1106,34 +1284,38 @@ app.get('/api/diff-cache/vobs/compare/:requestId/file', (req, res) => {
 // see compareVobsFull's own comment in diff-cache.js for why this can take
 // longer but still stays feasible even on VOBs with tens of thousands of
 // files.
-const vobCompareFullJobs = new Map(); // requestId -> { phase, done, total, files: [], filesSkipped: [], finished, error }
+// Holds only small per-job STATE in memory (phase/counts/flags/servers) —
+// the file list itself lives on disk via VOB_COMPARE_JOBS_DIR, same as
+// vobCompareJobs above (see that Map's comment for why).
+const vobCompareFullJobs = new Map(); // requestId -> { phase, done, total, finished, error, servers }
 
 app.post('/api/diff-cache/vobs/compare-full', async (req, res) => {
   try {
-    const { vobA, vobB, sshConfig, sshServers } = req.body || {};
+    const { vobA, vobB, sshConfig, sshServers, excludeBinary } = req.body || {};
     if (!vobA || !vobB) {
       return res.status(400).json({ ok: false, error: 'vobA, vobB 파라미터가 필요합니다.' });
     }
     const servers = resolveAllSSHServers(sshServers, sshConfig);
 
     const requestId = `vobcmpfull_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const job = { phase: 'listing', done: 0, total: 0, files: [], filesSkipped: [], finished: false, error: null };
+    const job = { phase: 'listing', done: 0, total: 0, finished: false, error: null, servers };
     vobCompareFullJobs.set(requestId, job);
 
     compareVobsFull(vobA, vobB, servers, {
+      excludeBinary: !!excludeBinary,
       onProgress: ({ phase, done, total, newFiles }) => {
         job.phase = phase;
         job.done = done;
         job.total = total;
-        if (newFiles) job.files.push(...newFiles);
+        if (newFiles) appendCompareJobFiles(requestId, newFiles);
       }
     })
       .then(result => {
         job.phase = 'done';
         job.done = result.totalCompared;
         job.total = result.totalCompared;
-        job.files = result.files; // final sorted order replaces the as-found accumulation above
-        job.filesSkipped = result.filesSkipped;
+        // final sorted order replaces the as-found append-only accumulation above
+        writeFinalCompareJobFiles(requestId, result.files, result.filesSkipped);
         job.totalFilesA = result.totalFilesA;
         job.totalFilesB = result.totalFilesB;
         job.finished = true;
@@ -1150,11 +1332,15 @@ app.post('/api/diff-cache/vobs/compare-full', async (req, res) => {
   }
 });
 
-app.get('/api/diff-cache/vobs/compare-full/:requestId/progress', (req, res) => {
+app.get('/api/diff-cache/vobs/compare-full/:requestId/progress', async (req, res) => {
   const job = vobCompareFullJobs.get(req.params.requestId);
   if (!job) {
     return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
   }
+  // Same content-stripping as /vobs/compare/:id/progress above — a
+  // full-VOB compare can accumulate far more differing files, so this
+  // matters even more here.
+  const { files, filesSkipped } = await readCompareJobFiles(req.params.requestId, toLiteCompareFile);
   res.json({
     ok: true,
     phase: job.phase,
@@ -1162,29 +1348,56 @@ app.get('/api/diff-cache/vobs/compare-full/:requestId/progress', (req, res) => {
     total: job.total,
     totalFilesA: job.totalFilesA,
     totalFilesB: job.totalFilesB,
-    // Same content-stripping as /vobs/compare/:id/progress above — a
-    // full-VOB compare can accumulate far more differing files, so this
-    // matters even more here.
-    files: job.files.map(toLiteCompareFile),
-    filesSkipped: job.filesSkipped,
+    files,
+    filesSkipped,
     finished: job.finished,
     error: job.error
   });
+  // See the matching comment on /vobs/compare/:requestId/progress above —
+  // same reasoning, longer window, safe now that the file list lives on
+  // disk rather than staying resident in memory for the whole window.
   if (job.finished && !job.cleanupScheduled) {
     job.cleanupScheduled = true;
-    setTimeout(() => vobCompareFullJobs.delete(req.params.requestId), 30000);
+    setTimeout(() => {
+      vobCompareFullJobs.delete(req.params.requestId);
+      deleteCompareJobFile(req.params.requestId);
+    }, 600000);
   }
 });
 
-app.get('/api/diff-cache/vobs/compare-full/:requestId/file', (req, res) => {
+app.get('/api/diff-cache/vobs/compare-full/:requestId/file', async (req, res) => {
   const job = vobCompareFullJobs.get(req.params.requestId);
   if (!job) {
     return res.status(404).json({ ok: false, error: '요청을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
   }
   const { filePath } = req.query;
-  const file = job.files.find(f => f.filePath === filePath);
+  const file = await findCompareJobFile(req.params.requestId, filePath);
   if (!file) {
     return res.status(404).json({ ok: false, error: '해당 파일을 찾을 수 없습니다.' });
+  }
+  // compareVobsFull's size/mtime pre-filter deliberately never fetches
+  // content for files it can already prove differ by size alone (or treats
+  // as "same size, binary, unverified") or that only exist on one side —
+  // that's what makes scanning a whole VOB feasible at all (see its comment
+  // in diff-cache.js). But the user opening ONE specific file to actually
+  // SEE the diff is exactly the moment that shortcut stops being free: this
+  // lazily fetches real content for just this file, on demand, rather than
+  // handing back the content-less entry and rendering an empty diff.
+  // Fetched fresh every time rather than written back to the job file on
+  // disk — re-fetching on each click costs one more SSH round-trip, which
+  // is cheap next to never letting fetched content accumulate anywhere.
+  if ((!file.a.content || !file.b.content) && file.a.absolutePath && file.b.absolutePath && !file.onlyIn) {
+    try {
+      const { readLiveFileContentSSH } = await import('./ssh.js');
+      const [contentA, contentB] = await Promise.all([
+        readLiveFileContentSSH(job.servers, file.a.absolutePath),
+        readLiveFileContentSSH(job.servers, file.b.absolutePath)
+      ]);
+      file.a.content = contentA;
+      file.b.content = contentB;
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: `파일 내용을 가져오지 못했습니다: ${err.message}` });
+    }
   }
   res.json({ ok: true, file });
 });

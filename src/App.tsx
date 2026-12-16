@@ -21,6 +21,7 @@ import {
   controlDiffWorker
 } from './services/api';
 import { filterAndSearchCRs } from './services/searchEngine';
+import { usePresence } from './hooks/usePresence';
 import { Header } from './components/Header';
 import { DatasetSyncBanner } from './components/DatasetSyncBanner';
 import { SearchBar } from './components/SearchBar';
@@ -50,6 +51,7 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncToast, setSyncToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const onlineCount = usePresence();
 
   // View state
   const [activeTab, setActiveTab] = useState<ActiveTab>('search');
@@ -292,6 +294,7 @@ export function App() {
         onOpenAI={() => setIsAIOpen(true)}
         bookmarkedCount={bookmarks.size}
         mantisUrl={settings.mantisUrl}
+        onlineCount={onlineCount}
       />
 
       {/* 1.5 Real-time Dataset Collection Progress Banner (Right below Menu bar) */}

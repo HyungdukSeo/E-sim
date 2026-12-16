@@ -37,54 +37,12 @@ import {
 import { SideBySideDiffViewer } from './SideBySideDiffViewer';
 import { VobCompareFullPanel } from './VobCompareFullPanel';
 import { FileVersionChainPanel } from './VobHistoryView';
+import { CompareTreeNode, buildCompareTree, sortedChildKeys, countTreeFiles } from '../utils/compareTree';
 import { SSHConfig } from '../types/cr';
 import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
 
 interface VobCompareViewProps {
   sshConfig?: SSHConfig;
-}
-
-// Directory tree for the compare result list: when one side (e.g. "openssl"
-// vs "OPENSSL") touched a whole subtree the other side never did, the
-// difference list can be dozens of entries deep in one folder — flat lists
-// force scrolling past all of them to see anything else. A tree with
-// folders collapsed by default lets that whole subtree stay collapsed as
-// one line instead.
-interface CompareTreeNode {
-  name: string;
-  fullPath: string;
-  isFolder: boolean;
-  file?: VobCompareFile;
-  children: Record<string, CompareTreeNode>;
-}
-
-function buildCompareTree(files: VobCompareFile[]): CompareTreeNode {
-  const root: CompareTreeNode = { name: '', fullPath: '', isFolder: true, children: {} };
-  for (const f of files) {
-    const parts = f.filePath.replace(/^\/+/, '').split('/');
-    let current = root;
-    let accumulated = '';
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const isFile = i === parts.length - 1;
-      accumulated += (accumulated ? '/' : '') + part;
-      if (!current.children[part]) {
-        current.children[part] = { name: part, fullPath: accumulated, isFolder: !isFile, children: {} };
-      }
-      current = current.children[part];
-      if (isFile) current.file = f;
-    }
-  }
-  return root;
-}
-
-function sortedChildKeys(node: CompareTreeNode): string[] {
-  return Object.keys(node.children).sort((a, b) => {
-    const aFolder = node.children[a].isFolder;
-    const bFolder = node.children[b].isFolder;
-    if (aFolder !== bFolder) return aFolder ? -1 : 1;
-    return a.localeCompare(b);
-  });
 }
 
 // Dropdown button + checklist for one side's CR filter — unchecking a CR
@@ -159,7 +117,7 @@ const CompareTreeBadges: React.FC<{ file: VobCompareFile }> = ({ file: f }) => (
 );
 
 const CompareTreeNodeItem: React.FC<{
-  node: CompareTreeNode;
+  node: CompareTreeNode<VobCompareFile>;
   level: number;
   openFolders: Set<string>;
   toggleFolder: (path: string) => void;
@@ -170,12 +128,7 @@ const CompareTreeNodeItem: React.FC<{
     const keys = sortedChildKeys(node);
     // Folder-level file count (recursive) — lets the user judge "is this the
     // big openssl subtree I wanted to skip" without opening it first.
-    let fileCount = 0;
-    const countFiles = (n: CompareTreeNode) => {
-      if (!n.isFolder) { fileCount++; return; }
-      for (const k of Object.keys(n.children)) countFiles(n.children[k]);
-    };
-    countFiles(node);
+    const fileCount = countTreeFiles(node);
 
     return (
       <div className="select-none">
@@ -366,6 +319,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
   const [rightEncoding, setRightEncoding] = useState<'euc-kr' | 'utf-8'>('euc-kr');
   const [historySide, setHistorySide] = useState<{ side: 'a' | 'b'; filePath: string; checkinLog?: string } | null>(null);
   const [loadingFileContent, setLoadingFileContent] = useState(false);
+  const [fileContentError, setFileContentError] = useState<string | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
 
   // files from fetchVobCompareProgress never carry content/base64 (see
@@ -376,6 +330,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     setSelectedFile(f);
     setLeftEncoding(detectEncoding(f.a.base64));
     setRightEncoding(detectEncoding(f.b.base64));
+    setFileContentError(null);
     const requestId = activeRequestIdRef.current;
     if (!requestId) return;
     setLoadingFileContent(true);
@@ -385,9 +340,15 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
         setSelectedFile(res.file);
         setLeftEncoding(detectEncoding(res.file.a.base64));
         setRightEncoding(detectEncoding(res.file.b.base64));
+      } else {
+        // Most common cause: the compare finished and its grace window (10
+        // min, see server/index.js) expired before this file was clicked —
+        // silently keeping the content-less "lite" selection used to just
+        // render an empty diff with no indication why.
+        setFileContentError(res.error || '파일 내용을 가져오지 못했습니다. 비교 결과가 만료되었을 수 있습니다 — 다시 비교해주세요.');
       }
-    } catch (_) {
-      // Keep the lite (content-less) selection on failure rather than blocking selection entirely
+    } catch (err: any) {
+      setFileContentError(err.response?.data?.error || err.message || '파일 내용을 가져오는 중 오류가 발생했습니다.');
     } finally {
       setLoadingFileContent(false);
     }
@@ -962,6 +923,11 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                   <div className="flex items-center justify-center h-full text-slate-400 text-sm gap-2">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     파일 내용을 불러오는 중...
+                  </div>
+                ) : fileContentError ? (
+                  <div className="flex flex-col items-center justify-center h-full text-rose-300 text-sm text-center p-8 gap-2">
+                    <AlertCircle className="w-6 h-6" />
+                    {fileContentError}
                   </div>
                 ) : (
                 <SideBySideDiffViewer

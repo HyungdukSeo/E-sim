@@ -97,6 +97,18 @@ export function findCheckinLogEntry(checkinLog, filePath) {
   const baseFileName = filePath.split('/').pop() || filePath;
   const cleanReqPath = filePath.replace(/(_|@@)\/.*$/, '');
   const reqVobKey = extractVobKey(filePath);
+  // A checkin line for exactly cleanReqPath always has it immediately
+  // followed by its element-suffix marker ("_" or "@@"), e.g.
+  // ".../UEnc_/main/4,...". A PLAIN l.includes(cleanReqPath) also matches
+  // every line for a file INSIDE that path (e.g. ".../UEnc/UEncTool/
+  // filemanager.c_/main/1,...", since cleanReqPath is a string prefix of
+  // that line too) — confirmed: this silently made a directory element's
+  // own checkin line lose out to some unrelated file nested under it,
+  // which then got mistaken for the directory's content entirely (VOB
+  // 비교 showed a C source file's text where a directory ("UEnc") was
+  // expected). Anchoring the match to the suffix marker rejects those
+  // nested-file lines while still matching the real line for this exact path.
+  const exactPathRe = new RegExp(`${cleanReqPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|@@)/`);
 
   let bestMatch = null;
   let bestScore = -1; // 3: exact full path, 2: same VOB key + baseFileName, 1: baseFileName only (if relative)
@@ -104,7 +116,7 @@ export function findCheckinLogEntry(checkinLog, filePath) {
   for (const l of lines) {
     if (!l.trim()) continue;
     let score = -1;
-    if (l.includes(cleanReqPath)) {
+    if (exactPathRe.test(l)) {
       score = 3;
     } else if (reqVobKey && l.includes(reqVobKey) && l.includes(baseFileName)) {
       score = 2;

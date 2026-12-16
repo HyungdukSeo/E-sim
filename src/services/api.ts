@@ -86,6 +86,19 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
+// Presence: this server is shared over the LAN (see usePresence.ts), so a
+// heartbeat here keeps this tab/window counted as "currently open" and the
+// count read-back is how many such heartbeats (across everyone pointed at
+// this server) are still fresh — see PRESENCE_STALE_MS in server/index.js.
+export async function sendPresenceHeartbeat(sessionId: string): Promise<void> {
+  await axios.post(`${API_BASE}/presence/heartbeat`, { sessionId });
+}
+
+export async function fetchPresenceCount(): Promise<{ ok: boolean; count: number }> {
+  const res = await axios.get(`${API_BASE}/presence/count`);
+  return res.data;
+}
+
 export async function fetchSettingsFromDisk(): Promise<AppSettings | null> {
   try {
     const res = await axios.get(`${API_BASE}/settings`);
@@ -496,6 +509,10 @@ export interface VobCompareFullFile {
   fileName: string;
   onlyIn?: 'a' | 'b';
   fromCache?: boolean;
+  // Same size on both sides but a binary file, so content was never fetched
+  // to check byte-equality (see compareVobsFull's comment) — shown as "같은
+  // 크기(바이너리, 내용 확인 불가)" rather than silently treated as identical.
+  isBinarySameSize?: boolean;
   a: { absolutePath: string | null; size?: number; content?: string };
   b: { absolutePath: string | null; size?: number; content?: string };
 }
@@ -504,9 +521,10 @@ export async function startVobCompareFull(
   vobA: string,
   vobB: string,
   sshConfig?: SSHConfig,
-  sshServers?: SSHConfig[]
+  sshServers?: SSHConfig[],
+  excludeBinary?: boolean
 ): Promise<{ ok: boolean; requestId: string }> {
-  const resp = await axios.post(`${API_BASE}/diff-cache/vobs/compare-full`, { vobA, vobB, sshConfig, sshServers });
+  const resp = await axios.post(`${API_BASE}/diff-cache/vobs/compare-full`, { vobA, vobB, sshConfig, sshServers, excludeBinary });
   return resp.data;
 }
 

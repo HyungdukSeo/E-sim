@@ -1233,8 +1233,15 @@ export function extractFileCheckinLog(fullLog, filePath) {
   const reqVob = extractVobFromPath(filePath);
   const lines = fullLog.split(/\r?\n/);
   const matched = [];
+  // See findCheckinLogEntry's comment in ssh.js: a bare l.includes(cleanReqPath)
+  // also matches every line for a file NESTED under cleanReqPath (its own
+  // path is a superstring with cleanReqPath as a prefix), so looking up a
+  // directory element's own checkin history pulled in every file inside it
+  // too. Anchoring to the element-suffix marker restricts this to real
+  // lines for exactly this path.
+  const exactPathRe = new RegExp(`${cleanReqPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|@@)/`);
   for (const l of lines) {
-    if (l.includes(cleanReqPath)) {
+    if (exactPathRe.test(l)) {
       matched.push(l.trim());
       continue;
     }
@@ -2155,9 +2162,19 @@ export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
   const newCacheEntries = {};
   const toFetch = [];
 
+  // Binary files are INCLUDED by default (judged by size only, same as any
+  // other file above) — options.excludeBinary opts into the old
+  // always-skip behavior for when the user only cares about source changes.
+  // Content is never fetched for a binary either way: even two same-size
+  // binaries landing in the "needs content fetch" bucket below would just
+  // get byte-for-byte text-diffed, which is meaningless for a binary and
+  // wastes an SSH round-trip — so a same-size binary pair is reported as
+  // "can't tell, no content comparison" rather than silently calling it
+  // identical.
   for (const relativePath of relativePathsList) {
     const fileName = relativePath.split('/').pop() || relativePath;
-    if (isBinaryFile(fileName, relativePath)) continue;
+    const isBin = isBinaryFile(fileName, relativePath);
+    if (isBin && options.excludeBinary) continue;
 
     const metaA = listingA.files.get(relativePath) || null;
     const metaB = listingB.files.get(relativePath) || null;
@@ -2185,6 +2202,24 @@ export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
         b: { absolutePath: metaB.absolutePath, size: metaB.size }
       });
       newCacheEntries[relativePath] = { sizeA: metaA.size, sizeB: metaB.size, mtimeA: metaA.mtime, mtimeB: metaB.mtime, identical: false };
+      continue;
+    }
+
+    // Same-size binary pair: can't meaningfully text-diff it, and a
+    // byte-identical check would need the same SSH content fetch a real
+    // diff does anyway with none of the benefit — reported as "same size,
+    // content unverified" rather than silently assumed identical or forced
+    // through the text-diff path below. Not cached either: there's no
+    // verdict to reuse next time, only a size/mtime pair that'll just
+    // re-hit this same branch.
+    if (isBin) {
+      results.push({
+        filePath: relativePath,
+        fileName,
+        isBinarySameSize: true,
+        a: { absolutePath: metaA.absolutePath, size: metaA.size },
+        b: { absolutePath: metaB.absolutePath, size: metaB.size }
+      });
       continue;
     }
 

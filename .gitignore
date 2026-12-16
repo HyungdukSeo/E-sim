@@ -22,6 +22,8 @@ data/cr_meta.json
 data/settings.json
 data/diff_cache/
 data/forced_text_files.json
+data/vob_full_compare_cache/
+data/vob_compare_jobs/
 server/data/cr_cache.json
 *.json.gz
 
