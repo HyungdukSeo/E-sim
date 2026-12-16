@@ -1294,18 +1294,22 @@ function extractViewTagFromLine(line) {
   return null;
 }
 
-// A checkinLog line's own comment carries the ACTUAL checkin date for that
-// specific version (e.g. "crdb00016126,dev edited, By /view/hyungduk_view,
-// 12/15/26 16:07:50, arena") as MM/DD/YY, right after the view tag. This is
-// NOT the same as the CR's dateSubmitted (when the Mantis ticket was first
-// filed) — a long-lived CR can stay open for months, accumulating checkins
-// on many different days, so using dateSubmitted for every one of its
-// versions made every version of such a CR show that CR's original filing
-// date instead of when that version was actually checked in (confirmed:
-// CR filed in September, file versions checked in through December all
-// showed "2026-09-15"). Falls back to null when the line has no view-tagged
-// comment at all (older format) so callers can fall back to dateSubmitted.
-const CHECKIN_DATE_RE = /By\s+\/view\/[a-zA-Z0-9_\-\.]+,\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/;
+// A checkinLog line carries the ACTUAL checkin date for that specific
+// version as its own CSV field — confirmed against real data, one line
+// looks like:
+//   /vobs/REL/.../filemanager.c_/main/21,hyungduk_view,12/15/26_16:07:50,crdb00016126,arena
+// i.e. <path>_/main/<ver>,<viewTag>,MM/DD/YY_HH:MM:SS,<crid>,<project> — the
+// date is the field right after the view tag, MM/DD/YY with an underscore
+// (not a space) before the time. This is NOT the same as the CR's
+// dateSubmitted (when the Mantis ticket was first filed) — a long-lived CR
+// stays open for months, accumulating checkins on many different days, so
+// using dateSubmitted for every one of its versions made every version of
+// such a CR show that CR's original filing date instead of when that
+// version was actually checked in (confirmed: CR filed in September, file
+// versions checked in through December all showed "2026-09-15"). Falls back
+// to null when the line doesn't match this shape (older/different format)
+// so callers can fall back to dateSubmitted.
+const CHECKIN_DATE_RE = /,(\d{1,2})\/(\d{1,2})\/(\d{2,4})_\d{1,2}:\d{2}:\d{2},/;
 
 function extractCheckinDateFromLine(line) {
   if (!line) return null;
@@ -1320,13 +1324,20 @@ function extractCheckinDateFromLine(line) {
 // one line that actually created `targetVersion` and extracts ITS checkin
 // date — vs. extractCheckinDateFromLine on the excerpt's first/last line,
 // which would grab whichever version happened to be listed there instead of
-// the one actually being displayed.
+// the one actually being displayed. `targetVersion` can be either a bare
+// number (as mapFileVersionsToCRs' verNum is) or the "@@/main/21"-style
+// suffix string fetchFileDiffSSH returns as newVersion/oldVersion — plain
+// Number() on the latter is NaN, which silently never matched anything, so
+// this pulls the trailing number out of either shape before comparing.
 function extractCheckinDateForVersion(fileCheckinLog, targetVersion) {
-  if (!fileCheckinLog || targetVersion === null || targetVersion === undefined) return null;
+  if (!fileCheckinLog || targetVersion === null || targetVersion === undefined || targetVersion === '') return null;
+  const targetMatch = String(targetVersion).match(/(\d+)\s*$/);
+  if (!targetMatch) return null;
+  const targetNum = parseInt(targetMatch[1], 10);
   for (const l of fileCheckinLog.split(/\r?\n/)) {
     const vMatch = l.match(/(_|@@)(\/[a-zA-Z0-9_\-\.\/]+)\/(\d+)/);
     if (!vMatch) continue;
-    if (parseInt(vMatch[3], 10) !== Number(targetVersion)) continue;
+    if (parseInt(vMatch[3], 10) !== targetNum) continue;
     const date = extractCheckinDateFromLine(l);
     if (date) return date;
   }
