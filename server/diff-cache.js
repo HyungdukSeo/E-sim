@@ -1241,10 +1241,31 @@ function normalizeVobPath(filePath) {
  */
 export function extractFileCheckinLog(fullLog, filePath) {
   if (!fullLog || !filePath) return '';
+  return extractFileCheckinLogFromLines(fullLog.split(/\r?\n/), filePath);
+}
+
+// getVobHistory calls extractFileCheckinLog once per FILE, but a single CR's
+// checkinLog (shared across all of that CR's files) can run to 1M+ chars /
+// 10K+ lines — re-splitting and re-scanning it per file turned a 44-CR,
+// 1700-file VOB history request into 100%-CPU, 2-minute+ responses on nana's
+// older, non-turbo Xeon (confirmed: node pegged at 100% on one core for the
+// whole request, no I/O wait). Splitting into lines once per CR and reusing
+// across its files removes the O(files × lines) blowup.
+const checkinLogLinesCache = new Map(); // fullLog string -> split lines
+function getCheckinLogLines(fullLog) {
+  let lines = checkinLogLinesCache.get(fullLog);
+  if (!lines) {
+    lines = fullLog.split(/\r?\n/);
+    checkinLogLinesCache.set(fullLog, lines);
+  }
+  return lines;
+}
+
+function extractFileCheckinLogFromLines(lines, filePath) {
+  if (!filePath) return '';
   const baseFileName = filePath.split('/').pop() || filePath;
   const cleanReqPath = filePath.replace(/(_|@@)\/.*$/, '');
   const reqVob = extractVobFromPath(filePath);
-  const lines = fullLog.split(/\r?\n/);
   const matched = [];
   // See findCheckinLogEntry's comment in ssh.js: a bare l.includes(cleanReqPath)
   // also matches every line for a file NESTED under cleanReqPath (its own
@@ -1752,7 +1773,9 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
       if (f.isDirectory || isDirectoryElement(f.fileName, f.filePath, f.unifiedDiff)) continue;
       if (cachedDirPaths.has(f.filePath)) continue;
 
-      const fileCheckinLog = extractFileCheckinLog(cr.checkinLog, f.filePath);
+      const fileCheckinLog = cr.checkinLog
+        ? extractFileCheckinLogFromLines(getCheckinLogLines(cr.checkinLog), f.filePath)
+        : '';
       entries.push({
         crid: cr.crid,
         id: cr.id,
@@ -1825,7 +1848,9 @@ export async function getVobHistory(vobName, allCrs, viewTag = null) {
         newVersion: '',
         unifiedDiff: '',
         fetchedAt: null,
-        checkinLog: extractFileCheckinLog(cr.checkinLog, fp)
+        checkinLog: cr.checkinLog
+          ? extractFileCheckinLogFromLines(getCheckinLogLines(cr.checkinLog), fp)
+          : ''
       });
     }
 
