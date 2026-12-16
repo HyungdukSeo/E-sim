@@ -8,7 +8,10 @@ import { sshPool } from './ssh-pool.js';
 import { DATA_DIR, ROOT_DIR } from './paths.js';
 import { toLiteCache, getLiteMetaPath } from './cache-lite.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// See the matching comment in server/paths.js for why this isn't named
+// __dirname (the dev/web Babel build transpiles import.meta.url to a
+// CommonJS equivalent, which broke under that name).
+const _moduleDirname = path.dirname(fileURLToPath(import.meta.url));
 
 // A cache file below this size is parsed inline (JSON.parse cost is trivial
 // enough that spinning up a worker round-trip would be pure overhead).
@@ -23,7 +26,7 @@ const pendingWorkerRequests = new Map();
 
 function getJsonParseWorker() {
   if (jsonParseWorker) return jsonParseWorker;
-  jsonParseWorker = new Worker(path.join(__dirname, 'json-parse-worker.js'), {
+  jsonParseWorker = new Worker(path.join(_moduleDirname, 'json-parse-worker.js'), {
     execArgv: ['--max-old-space-size=4096'],
     resourceLimits: { maxOldSpaceSizeMb: 4096 }
   });
@@ -105,7 +108,7 @@ const pendingStringifyRequests = new Map();
 
 function getJsonStringifyWorker() {
   if (jsonStringifyWorker) return jsonStringifyWorker;
-  jsonStringifyWorker = new Worker(path.join(__dirname, 'json-stringify-worker.js'), {
+  jsonStringifyWorker = new Worker(path.join(_moduleDirname, 'json-stringify-worker.js'), {
     execArgv: ['--max-old-space-size=4096'],
     resourceLimits: { maxOldSpaceSizeMb: 4096 }
   });

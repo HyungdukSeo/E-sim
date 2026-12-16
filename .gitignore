@@ -7,6 +7,7 @@ yarn-error.log*
 # Build outputs
 dist/
 dist-ssr/
+dist-server/
 *.local
 
 # Environment & OS files

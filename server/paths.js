@@ -3,9 +3,16 @@ import path from 'path';
 import os from 'os';
 import { fileURLToPath } from 'url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-export const ROOT_DIR = path.resolve(__dirname, '..');
+// Named differently from the conventional __filename/__dirname: those are
+// also what CommonJS provides as module-scoped globals, and the dev/web
+// build (babel.server.config.cjs, targeting Node 10 for an old-glibc host)
+// transpiles this ESM import.meta.url expression down to a CommonJS
+// equivalent — naming the result identically to the native CommonJS
+// global it lives alongside caused the transpiled output to reference
+// itself before its own declaration ran.
+const _moduleFilename = fileURLToPath(import.meta.url);
+const _moduleDirname = path.dirname(_moduleFilename);
+export const ROOT_DIR = path.resolve(_moduleDirname, '..');
 
 export function getBundledDataDirectory() {
   const localData = path.join(ROOT_DIR, 'data');

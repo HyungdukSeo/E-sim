@@ -17,9 +17,13 @@ import { sshPool } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
+// See the matching comment in server/paths.js for why these aren't named
+// __filename/__dirname (the dev/web Babel build targets Node 10 and
+// transpiles import.meta.url to a CommonJS equivalent — naming the result
+// identically to CommonJS's own __filename/__dirname globals broke that).
+const _moduleFilename = fileURLToPath(import.meta.url);
+const _moduleDirname = path.dirname(_moduleFilename);
+const ROOT_DIR = path.resolve(_moduleDirname, '..');
 let DIST_DIR = path.join(ROOT_DIR, 'dist');
 if (process.resourcesPath && !fs.existsSync(DIST_DIR)) {
   const unpackedDist = path.join(process.resourcesPath, 'app.asar.unpacked', 'dist');

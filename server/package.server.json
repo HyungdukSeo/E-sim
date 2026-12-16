@@ -1,0 +1,17 @@
+{
+  "name": "mantis-cr-search-hub-server",
+  "private": true,
+  "version": "1.0.8",
+  "description": "Runtime-only package.json for the dev/web (nana) deployment — lists just what server/*.js actually requires, so `npm install --omit=dev` there pulls a minimal node_modules instead of the full repo's frontend + build-tool dependency tree.",
+  "dependencies": {
+    "axios": "^1.7.9",
+    "compression": "^1.8.1",
+    "core-js": "^3.51.0",
+    "cors": "^2.8.5",
+    "csv-parse": "^5.6.0",
+    "diff": "^9.0.0",
+    "express": "^4.21.2",
+    "iconv-lite": "^0.7.3",
+    "ssh2": "^1.17.0"
+  }
+}
