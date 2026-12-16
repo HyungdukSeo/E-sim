@@ -292,6 +292,52 @@ start.bat
 
 ---
 
+### 4️⃣ 🖥️ 사내 공용 웹서버로 배포하기 (`dev/web` 브랜치)
+
+`server/index.js`는 Electron과 완전히 독립적인 순수 Node/Express 서버이자,
+`dist/`를 직접 정적으로 서빙합니다. 각자 PC에 앱을 설치하는 대신, 사내망
+서버 한 대에 이 레포를 띄워두고 **브라우저로 여러 사람이 동시에 접속해
+쓰는 공용 서비스**로 운영할 수 있습니다. 이 용도의 변경사항(접속자 수/
+서버 혼잡도 표시, 동시 접속 트래픽에 맞춘 백그라운드 인덱서 스로틀링 등)은
+`dev/web` 브랜치에 모여 있습니다.
+
+<details>
+<summary><strong>웹서버 배포 가이드 펼치기</strong></summary>
+
+#### 일반적인 최신 리눅스(Node 18+ 설치 가능)에 배포
+
+```bash
+git clone https://github.com/HyungdukSeo/E-sim.git /opt/mantis-cr-hub
+cd /opt/mantis-cr-hub
+git checkout dev/web
+npm install
+npm run build        # dist/ 생성
+npm run start:web    # build + node server/index.js (포트 3001)
+```
+
+상시 구동(systemd)은 `deploy/mantis-cr-hub.service` 참고. 전체 절차와
+`USER_DATA_DIR` 등 환경변수 설명은 **[`deploy/README.md`](deploy/README.md)**
+문서에 정리되어 있습니다.
+
+#### RHEL 6 계열 등 Node 18+를 못 올리는 레거시 OS에 배포
+
+glibc 2.12처럼 아주 오래된 환경(폐쇄망 전용 서버 등)에는 Node 공식
+바이너리도, 최신 Node를 소스로 직접 빌드하는 것도 안 됩니다. 이 경우를
+위해 `dev/web` 브랜치에는 **Babel로 서버 코드를 Node 10 호환
+CommonJS로 자동 변환하는 빌드 파이프라인**(`npm run build:server-legacy`
+→ `dist-server/`)이 포함되어 있습니다.
+
+실제로 사내망 전용 레거시 호스트(RHEL 6.4/glibc 2.12, 외부 인터넷 차단)에
+이 방식으로 배포해 운영 중이며, 적용한 디렉토리 구조·환경변수·설치
+패키지·SysV init 서비스 등록 절차, 그리고 빌드 과정에서 발견한 문제들
+(`matchAll` 미지원, `csv-parse` 서브패스 해석 실패 등)과 그 해결 방법을
+**[`deploy/README.md`](deploy/README.md)의 "레거시 OS에 배포하기" 섹션**에
+상세히 정리해 두었습니다.
+
+</details>
+
+---
+
 ## ⚙️ ClearCase SSH 서버 연동 설정
 
 웹 화면 우측 상단의 **`[⚙️ 설정]`** 아이콘을 클릭하여 SSH 접속 정보를 입력합니다:
