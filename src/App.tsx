@@ -55,6 +55,16 @@ export function App() {
 
   // View state
   const [activeTab, setActiveTab] = useState<ActiveTab>('search');
+  // Tabs the user has opened at least once this session — a tab's panel
+  // only ever mounts once it's in this set (and then stays mounted, just
+  // hidden via CSS, so its state survives switching away). Tabs never
+  // opened stay fully unmounted: no wasted initial API calls/memory for
+  // tabs the user never visits, vs. eagerly mounting every tab up front.
+  const [visitedTabs, setVisitedTabs] = useState<Set<ActiveTab>>(() => new Set(['search']));
+  const switchTab = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)));
+  };
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [selectedCR, setSelectedCR] = useState<CRItem | null>(null);
   const [compareTargetCRs, setCompareTargetCRs] = useState<CRItem[] | null>(null);
@@ -65,12 +75,12 @@ export function App() {
   const handleOpenVobHistory = (vob: string) => {
     setSelectedCR(null);
     setSelectedVobHistory(vob);
-    setActiveTab('vobHistory');
+    switchTab('vobHistory');
   };
   const handleOpenVobTree = (vob: string) => {
     setSelectedCR(null);
     setFocusTreeVob(vob);
-    setActiveTab('vobTree');
+    switchTab('vobTree');
   };
 
   // Modals
@@ -287,7 +297,7 @@ export function App() {
         totalCount={allCrs.length}
         filteredCount={searchResult.totalMatches}
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={switchTab}
         onSync={handleSync}
         isSyncing={isSyncing}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -316,8 +326,16 @@ export function App() {
           </div>
         ) : (
           <>
+            {/* Every tab panel below stays mounted at all times and is just
+                hidden via CSS (rather than conditionally rendered) when not
+                active — per the user's own request, switching tabs must not
+                reset a tab's in-progress state (e.g. a VOB compare result,
+                scroll position, open filters). Conditionally rendering a
+                panel unmounts its whole component tree on every tab switch,
+                which wipes all of that state the moment the user looks away. */}
+
             {/* SEARCH / BOOKMARKS TAB */}
-            {(activeTab === 'search' || activeTab === 'bookmarks') && (
+            <div className={activeTab === 'search' || activeTab === 'bookmarks' ? '' : 'hidden'}>
               <div className="space-y-4">
                 
                 {/* Search Bar */}
@@ -417,56 +435,66 @@ export function App() {
                   </div>
                 </div>
               </div>
-            )}
+            </div>
 
             {/* ANALYTICS TAB */}
-            {activeTab === 'analytics' && (
-              <Dashboard
-                allCrs={allCrs}
-                onApplyFilter={setFilterState}
-                onSwitchToSearch={() => setActiveTab('search')}
-              />
+            {visitedTabs.has('analytics') && (
+              <div className={activeTab === 'analytics' ? '' : 'hidden'}>
+                <Dashboard
+                  allCrs={allCrs}
+                  onApplyFilter={setFilterState}
+                  onSwitchToSearch={() => switchTab('search')}
+                />
+              </div>
             )}
 
             {/* VOB HISTORY TAB: CR-number-agnostic change history browsed by VOB */}
-            {activeTab === 'vobHistory' && (
-              <VobHistoryView
-                initialVob={selectedVobHistory}
-                onSelectCR={crid => {
-                  const cr = allCrs.find(c => c.crid === crid);
-                  if (cr) setSelectedCR(cr);
-                }}
-                sshConfig={settings.ssh}
-              />
+            {visitedTabs.has('vobHistory') && (
+              <div className={activeTab === 'vobHistory' ? '' : 'hidden'}>
+                <VobHistoryView
+                  initialVob={selectedVobHistory}
+                  onSelectCR={crid => {
+                    const cr = allCrs.find(c => c.crid === crid);
+                    if (cr) setSelectedCR(cr);
+                  }}
+                  sshConfig={settings.ssh}
+                />
+              </div>
             )}
 
             {/* VOB LINEAGE TREE TAB: Base -> Derived hierarchy visualization */}
-            {activeTab === 'vobTree' && (
-              <VobLineageTreeView
-                allCrs={allCrs}
-                mantisUrl={settings.mantisUrl}
-                focusVob={focusTreeVob}
-                onSelectVob={(vob) => {
-                  setSelectedVobHistory(vob);
-                  setActiveTab('vobHistory');
-                }}
-              />
+            {visitedTabs.has('vobTree') && (
+              <div className={activeTab === 'vobTree' ? '' : 'hidden'}>
+                <VobLineageTreeView
+                  allCrs={allCrs}
+                  mantisUrl={settings.mantisUrl}
+                  focusVob={focusTreeVob}
+                  onSelectVob={(vob) => {
+                    setSelectedVobHistory(vob);
+                    switchTab('vobHistory');
+                  }}
+                />
+              </div>
             )}
 
             {/* VIEW HISTORY TAB: browse by ClearCase setview name (e.g. hyungduk_view) -> VOB -> CR -> file diff */}
-            {activeTab === 'viewHistory' && (
-              <ViewHistoryView
-                onSelectCR={crid => {
-                  const cr = allCrs.find(c => c.crid === crid);
-                  if (cr) setSelectedCR(cr);
-                }}
-                sshConfig={settings.ssh}
-              />
+            {visitedTabs.has('viewHistory') && (
+              <div className={activeTab === 'viewHistory' ? '' : 'hidden'}>
+                <ViewHistoryView
+                  onSelectCR={crid => {
+                    const cr = allCrs.find(c => c.crid === crid);
+                    if (cr) setSelectedCR(cr);
+                  }}
+                  sshConfig={settings.ssh}
+                />
+              </div>
             )}
 
             {/* VOB COMPARE TAB: diff two VOBs branched from the same BASE down to the files that actually differ */}
-            {activeTab === 'vobCompare' && (
-              <VobCompareView sshConfig={settings.ssh} />
+            {visitedTabs.has('vobCompare') && (
+              <div className={activeTab === 'vobCompare' ? '' : 'hidden'}>
+                <VobCompareView sshConfig={settings.ssh} />
+              </div>
             )}
           </>
         )}

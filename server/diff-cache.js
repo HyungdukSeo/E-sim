@@ -2777,6 +2777,14 @@ class BackgroundDiffIndexer {
           this.activeCrids.add(cr.crid);
           return cr;
         }
+        // No matching CR (stale/malformed id, or CR removed since it was
+        // queued) — drop its priority hints now rather than leaving them in
+        // priorityVobs/priorityTargetFiles forever, since nothing else will
+        // ever pick this priorityId again to clean them up.
+        this.priorityVobs.delete(normPriorityId);
+        this.priorityVobs.delete(priorityId);
+        this.priorityTargetFiles.delete(normPriorityId);
+        this.priorityTargetFiles.delete(priorityId);
       }
     }
 
