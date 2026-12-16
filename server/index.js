@@ -308,6 +308,67 @@ app.get('/api/presence/count', (req, res) => {
   res.json({ ok: true, count });
 });
 
+// Combined "서버 상태" snapshot: presence count plus enough about current
+// load (SSH pool usage, active background indexing, in-flight VOB
+// compares) that a user on a shared/busy server can tell FOR THEMSELVES
+// whether things feel slow because the server is genuinely under load
+// right now, rather than wondering silently. Deliberately one endpoint
+// (not presence + worker-status + a pool-status route called separately)
+// so the header's polling stays to a single request.
+app.get('/api/presence/status', (req, res) => {
+  const now = Date.now();
+  let onlineCount = 0;
+  for (const [sessionId, lastSeenAt] of presenceSessions.entries()) {
+    if (now - lastSeenAt > PRESENCE_STALE_MS) {
+      presenceSessions.delete(sessionId);
+    } else {
+      onlineCount++;
+    }
+  }
+
+  const pool = sshPool.getPoolStatus();
+  const indexer = backgroundDiffIndexer.getStatus();
+
+  // Jobs still actively running (not yet finished) — these are what a
+  // "someone else is doing a big VOB compare right now" list would show;
+  // a finished job sitting in its grace window doesn't count as current load.
+  const activeVobCompareJobs = [];
+  for (const [requestId, job] of vobCompareJobs.entries()) {
+    if (!job.finished) activeVobCompareJobs.push({ requestId, kind: 'quick', done: job.done, total: job.total });
+  }
+  for (const [requestId, job] of vobCompareFullJobs.entries()) {
+    if (!job.finished) activeVobCompareJobs.push({ requestId, kind: 'full', phase: job.phase, done: job.done, total: job.total });
+  }
+
+  // A simple 3-level read of "how busy is this right now" for the UI to
+  // color a badge with, rather than making every caller re-derive it from
+  // the raw numbers above. Pool usage and queued requests are the most
+  // direct signal of contention (an actual request is waiting on a
+  // connection slot); recent request volume and a throttled-down indexer
+  // are secondary signs of a busy shared server.
+  const poolUsageRatio = pool.totalCapacity > 0 ? pool.totalInUse / pool.totalCapacity : 0;
+  let level = 'idle';
+  if (pool.totalQueued > 0 || poolUsageRatio >= 0.9) {
+    level = 'busy';
+  } else if (poolUsageRatio >= 0.5 || pool.recentRequestCount >= 5 || activeVobCompareJobs.length > 0) {
+    level = 'moderate';
+  }
+
+  res.json({
+    ok: true,
+    onlineCount,
+    level,
+    pool,
+    indexer: {
+      status: indexer.status,
+      concurrency: indexer.concurrency,
+      activeWorkers: indexer.activeWorkers,
+      percentage: indexer.percentage
+    },
+    activeVobCompareJobs
+  });
+});
+
 // 2. Get All CRs
 app.get('/api/crs', (req, res) => {
   const { meta, crs } = getLocalDatabase();

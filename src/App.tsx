@@ -51,7 +51,7 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncToast, setSyncToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
-  const onlineCount = usePresence();
+  const serverStatus = usePresence();
 
   // View state
   const [activeTab, setActiveTab] = useState<ActiveTab>('search');
@@ -294,7 +294,7 @@ export function App() {
         onOpenAI={() => setIsAIOpen(true)}
         bookmarkedCount={bookmarks.size}
         mantisUrl={settings.mantisUrl}
-        onlineCount={onlineCount}
+        serverStatus={serverStatus}
       />
 
       {/* 1.5 Real-time Dataset Collection Progress Banner (Right below Menu bar) */}

@@ -168,6 +168,13 @@ class SSHConnectionPool {
     this.maxPerHost = MAX_CONNECTIONS_PER_HOST;
     this.vipActiveUntil = 0; // Timestamp when VIP priority burst is active
     this.lastUserActivity = 0; // Timestamp when user last interacted with UI
+    // Recent request timestamps (last ~2s), used to tell "one person just
+    // clicked something" apart from "several people are using this shared
+    // server right now" — see indexerConcurrencyBudget() below. A single
+    // user's clicks land a few hundred ms apart at most; several people
+    // browsing concurrently keep this well above that even when no one
+    // individual is doing anything unusual.
+    this.recentRequestTimestamps = [];
 
     // Periodic idle reaper (closes connections unused for > 60s)
     this.reaperInterval = setInterval(() => this._reapIdle(), 15000);
@@ -183,11 +190,74 @@ class SSHConnectionPool {
   }
 
   notifyUserActive() {
-    this.lastUserActivity = Date.now();
+    const now = Date.now();
+    this.lastUserActivity = now;
+    this.recentRequestTimestamps.push(now);
+    // Trim occasionally rather than on every call — this list is read far
+    // more often (every indexer tick) than it needs exact trimming.
+    if (this.recentRequestTimestamps.length > 200) {
+      const cutoff = now - 2000;
+      this.recentRequestTimestamps = this.recentRequestTimestamps.filter(t => t > cutoff);
+    }
   }
 
   isUserActive() {
     return (Date.now() - this.lastUserActivity < 1500) || (Date.now() < this.vipActiveUntil);
+  }
+
+  // How many concurrent indexer workers are allowed right now, given recent
+  // request traffic. On a single-user desktop install, any request at all
+  // used to pause the background indexer entirely (isUserActive() being
+  // true blocked it outright) — fine when "someone's using it" and "no one
+  // is" are the only two states. On a shared server with several people
+  // browsing at once, requests arrive back-to-back essentially always, so
+  // that same rule would starve the indexer permanently rather than just
+  // politely stepping aside for a moment. Scaling the allowed concurrency
+  // down (never to zero) by how many distinct recent requests there were,
+  // instead of cutting it to zero the instant ANY request lands, keeps
+  // indexing progressing under real concurrent load while still yielding
+  // most of the pool to active UI requests.
+  indexerConcurrencyBudget(maxConcurrency) {
+    const now = Date.now();
+    const recentCount = this.recentRequestTimestamps.filter(t => now - t < 1500).length;
+    if (recentCount === 0) return maxConcurrency; // no one around — full speed
+    if (now < this.vipActiveUntil) return 1; // an explicit VIP burst (e.g. connection test) still gets priority
+    // 1 request in the window reads as "one person just clicked something"
+    // (the old all-or-nothing behavior) — a handful more reads as multiple
+    // concurrent users, where indexing should keep making some progress
+    // rather than stall until the server goes quiet, which on a shared
+    // instance may never happen.
+    if (recentCount <= 1) return 0;
+    if (recentCount <= 4) return Math.max(1, Math.floor(maxConcurrency / 2));
+    return Math.max(1, Math.floor(maxConcurrency / 4));
+  }
+
+  // Summarizes current load across every host this pool talks to — backs
+  // the "서버 상태" indicator in the UI header so users on a shared server
+  // can see for themselves whether it's busy (connections maxed out,
+  // requests queued) or has headroom, instead of just noticing things feel
+  // slow with no way to tell why.
+  getPoolStatus() {
+    let totalInUse = 0;
+    let totalCapacity = 0;
+    let totalQueued = 0;
+    const perHost = [];
+    for (const [hostKey, hostPool] of this.pools.entries()) {
+      const inUse = hostPool.filter(h => h.inUse).length;
+      const queued = (this.queues.get(hostKey) || []).length;
+      totalInUse += inUse;
+      totalCapacity += this.maxPerHost;
+      totalQueued += queued;
+      perHost.push({ host: hostKey, inUse, capacity: this.maxPerHost, queued });
+    }
+    return {
+      maxPerHost: this.maxPerHost,
+      totalInUse,
+      totalCapacity,
+      totalQueued,
+      perHost,
+      recentRequestCount: this.recentRequestTimestamps.filter(t => Date.now() - t < 1500).length
+    };
   }
 
   isVIPActive() {

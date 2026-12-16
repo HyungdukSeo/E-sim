@@ -99,6 +99,41 @@ export async function fetchPresenceCount(): Promise<{ ok: boolean; count: number
   return res.data;
 }
 
+export interface ServerStatus {
+  ok: boolean;
+  onlineCount: number;
+  level: 'idle' | 'moderate' | 'busy';
+  pool: {
+    maxPerHost: number;
+    totalInUse: number;
+    totalCapacity: number;
+    totalQueued: number;
+    perHost: Array<{ host: string; inUse: number; capacity: number; queued: number }>;
+    recentRequestCount: number;
+  };
+  indexer: {
+    status: string;
+    concurrency: number;
+    activeWorkers: number;
+    percentage: number;
+  };
+  activeVobCompareJobs: Array<{
+    requestId: string;
+    kind: 'quick' | 'full';
+    phase?: string;
+    done: number;
+    total: number;
+  }>;
+}
+
+// Combined presence + load snapshot — see the matching comment on
+// /api/presence/status in server/index.js for why this is one call rather
+// than several.
+export async function fetchServerStatus(): Promise<ServerStatus> {
+  const res = await axios.get(`${API_BASE}/presence/status`);
+  return res.data;
+}
+
 export async function fetchSettingsFromDisk(): Promise<AppSettings | null> {
   try {
     const res = await axios.get(`${API_BASE}/settings`);

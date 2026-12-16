@@ -1,0 +1,20 @@
+[Unit]
+Description=Mantis CR Ultra Hub (web server)
+After=network.target
+
+[Service]
+Type=simple
+# Adjust to wherever this repo is checked out on the server
+WorkingDirectory=/opt/mantis-cr-hub
+ExecStart=/usr/bin/node server/index.js
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+Environment=PORT=3001
+# Where cr_database.json, settings.json, diff caches, etc. are written.
+# Defaults to <repo>/data if unset — set this to keep app data outside the
+# repo checkout (e.g. for backups, or to survive a `git pull` + rebuild).
+# Environment=USER_DATA_DIR=/var/lib/mantis-cr-hub
+
+[Install]
+WantedBy=multi-user.target
