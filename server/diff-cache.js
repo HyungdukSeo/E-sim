@@ -1306,15 +1306,22 @@ function extractViewTagFromLine(line) {
 // versions checked in through December all showed "2026-09-15"). Falls back
 // to null when the line doesn't match this shape (older/different format)
 // so callers can fall back to dateSubmitted.
-const CHECKIN_DATE_RE = /,(\d{1,2})\/(\d{1,2})\/(\d{2,4})_\d{1,2}:\d{2}:\d{2},/;
+const CHECKIN_DATE_RE = /,(\d{1,2})\/(\d{1,2})\/(\d{2,4})_(\d{1,2}):(\d{2}):(\d{2}),/;
 
+// Keeps the checkin TIME too (not just the date) — the version list's clock
+// icon next to this value was always meant to show a timestamp, but the
+// CR-filing-date fallback this replaced never had one, so it silently
+// rendered a bare date with no time for every entry. "YYYY-MM-DD HH:MM:SS"
+// stays a valid prefix for both the date-range filter (which only reads the
+// first 10 chars) and chronological sort (Date.parse/`new Date()` both parse
+// a space-separated date+time string the same as a date alone).
 function extractCheckinDateFromLine(line) {
   if (!line) return null;
   const m = CHECKIN_DATE_RE.exec(line);
   if (!m) return null;
-  const [, mm, dd, yy] = m;
+  const [, mm, dd, yy, hh, min, ss] = m;
   const year = yy.length === 2 ? `20${yy}` : yy;
-  return `${year}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
+  return `${year}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')} ${hh.padStart(2, '0')}:${min}:${ss}`;
 }
 
 // Finds, within a (possibly multi-version) per-file checkinLog excerpt, the
