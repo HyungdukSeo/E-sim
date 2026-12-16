@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Database,
   RefreshCw,
@@ -17,7 +17,9 @@ import {
   Users
 } from 'lucide-react';
 import { SyncMeta, ActiveTab } from '../types/cr';
+import { ServerStatus } from '../services/api';
 import { ThemeSwitcher } from './ThemeSwitcher';
+import { ServerStatusPanel } from './ServerStatusPanel';
 
 interface HeaderProps {
   meta: SyncMeta;
@@ -31,10 +33,10 @@ interface HeaderProps {
   onOpenAI: () => void;
   bookmarkedCount: number;
   mantisUrl: string;
-  // Count of currently-open tabs/windows across everyone pointed at this
-  // shared server (see usePresence.ts) — null until the first poll resolves,
-  // so the badge doesn't flash "0" for a moment on load.
-  onlineCount: number | null;
+  // Combined presence + load snapshot for this shared server (see
+  // usePresence.ts) — null until the first poll resolves, so the badge
+  // doesn't flash "0 / idle" for a moment on load.
+  serverStatus: ServerStatus | null;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -49,8 +51,9 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAI,
   bookmarkedCount,
   mantisUrl,
-  onlineCount
+  serverStatus
 }) => {
+  const [statusPanelOpen, setStatusPanelOpen] = useState(false);
   // Format last sync time nicely
   const formattedSyncTime = meta.lastSyncTime
     ? new Date(meta.lastSyncTime).toLocaleTimeString('ko-KR', {
@@ -94,16 +97,42 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
                 <span>동기화: {formattedSyncTime}</span>
               </span>
-              {onlineCount !== null && (
+              {serverStatus !== null && (
                 <>
                   <span className="text-slate-600">•</span>
-                  <span
-                    className="flex items-center gap-1"
-                    title="현재 이 서버에 접속 중인 창/탭 수"
-                  >
-                    <Users className="w-3.5 h-3.5 text-sky-400" />
-                    <span className="font-semibold text-slate-200">{onlineCount.toLocaleString()}</span>명 접속 중
-                  </span>
+                  <div className="relative">
+                    <button
+                      onClick={() => setStatusPanelOpen(o => !o)}
+                      className="flex items-center gap-1.5 cursor-pointer hover:brightness-125 transition-all"
+                      title="서버 상태 자세히 보기"
+                    >
+                      <Users className="w-3.5 h-3.5 text-sky-400" />
+                      <span className="font-semibold text-slate-200">{serverStatus.onlineCount.toLocaleString()}</span>명 접속 중
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          serverStatus.level === 'busy'
+                            ? 'bg-rose-400'
+                            : serverStatus.level === 'moderate'
+                              ? 'bg-amber-400'
+                              : 'bg-emerald-400'
+                        }`}
+                      />
+                      <span
+                        className={
+                          serverStatus.level === 'busy'
+                            ? 'text-rose-300'
+                            : serverStatus.level === 'moderate'
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
+                        }
+                      >
+                        {serverStatus.level === 'busy' ? '혼잡' : serverStatus.level === 'moderate' ? '보통' : '여유'}
+                      </span>
+                    </button>
+                    {statusPanelOpen && (
+                      <ServerStatusPanel status={serverStatus} onClose={() => setStatusPanelOpen(false)} />
+                    )}
+                  </div>
                 </>
               )}
             </div>

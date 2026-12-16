@@ -2921,14 +2921,21 @@ class BackgroundDiffIndexer {
         continue;
       }
 
-      // Yield if user is actively interacting with UI (clicking, viewing diffs)
-      if (sshPool.isUserActive()) {
+      // How many workers may run right now given recent request traffic —
+      // on a single-user install this is 0 whenever anything at all was
+      // just requested (same as the old isUserActive() gate below), but on
+      // a shared server where requests arrive back-to-back from several
+      // people, it scales down instead of to zero so indexing still makes
+      // progress rather than starving for as long as the server has ANY
+      // traffic (see indexerConcurrencyBudget's own comment in ssh-pool.js).
+      const effectiveConcurrency = Math.min(this.concurrency, sshPool.indexerConcurrencyBudget(this.concurrency));
+      if (effectiveConcurrency === 0) {
         await this._sleep(1000);
         continue;
       }
 
-      const servers = Array.isArray(this.sshConfig) 
-        ? this.sshConfig 
+      const servers = Array.isArray(this.sshConfig)
+        ? this.sshConfig
         : (this.sshConfig?.servers || (this.sshConfig?.host ? [this.sshConfig] : []));
       const hasValidServer = servers.some(s => s && s.host && s.enabled !== false);
       if (!hasValidServer) {
@@ -2944,8 +2951,8 @@ class BackgroundDiffIndexer {
         continue;
       }
 
-      // Dispatch parallel workers up to concurrency limit
-      while (this.isRunning && this.enabled && this.activeWorkers < this.concurrency && !sshPool.isUserActive()) {
+      // Dispatch parallel workers up to the (possibly traffic-reduced) concurrency limit
+      while (this.isRunning && this.enabled && this.activeWorkers < effectiveConcurrency) {
         const targetCR = this._pickNextCR(allCrs);
         if (!targetCR) {
           break; // No eligible CRs to dispatch at this moment
