@@ -8,29 +8,50 @@ import { Client } from 'ssh2';
 // ssh2 validates an exact `algorithms.*` array against what THIS Node's
 // crypto bindings can actually do, and throws on the very first entry it
 // doesn't recognize — aborting the whole connection before even trying the
-// algorithms listed after it. Node 10 (nana's runtime) has no curve25519
-// support in its crypto module at all (`crypto.getCurves()` doesn't list
-// it, even though its OpenSSL does), so listing 'curve25519-sha256' first
-// in a fixed kex array made every SSH connection from nana fail outright
-// with "Unsupported algorithm: curve25519-sha256" — never reaching the
-// ECDH/DH-group entries later in the same list, which nana's Node 10 CAN
-// do.
+// algorithms listed after it. Node 10 (nana's runtime) can't do
+// curve25519 kex OR ed25519 host keys at all, so listing
+// 'curve25519-sha256'/'ssh-ed25519' in the fixed algorithm arrays made
+// every SSH connection from nana fail outright with "Unsupported
+// algorithm: curve25519-sha256" (and, once that was fixed, "...
+// ssh-ed25519" next) — never reaching the ECDH/RSA/DSA entries later in
+// the same lists, which nana's Node 10 CAN do.
 //
-// An earlier version of this fix filtered the lists against ssh2's own
-// internal SUPPORTED_KEX/etc constants (via createRequire(import.meta.url)
-// + require('ssh2/lib/protocol/constants.js')), but createRequire doesn't
-// exist in Node 10's `module` module at all (added in Node 12.2) — that
-// version crashed the ENTIRE server on startup on nana ("TypeError:
-// (0, _module.createRequire) is not a function"), confirmed live and
-// rolled back immediately. crypto.getCurves() is used instead: it's a
-// plain public Node API that has existed since well before Node 10, so it
-// can't reintroduce the same crash on an old runtime.
-const NODE_CURVES = new Set(crypto.getCurves());
-const HAS_CURVE25519 = NODE_CURVES.has('x25519') || NODE_CURVES.has('curve25519');
+// Two earlier attempts at this fix broke nana outright before this one:
+// createRequire(import.meta.url) doesn't exist until Node 12.2 (crashed
+// the whole server on load), and dynamic import() of ssh2's own internal
+// constants.js threw "Not supported" when actually run on nana's Node 10
+// (confirmed live via SSH, not just assumed). ssh2 itself detects both of
+// these the same way internally (see node_modules/ssh2/lib/protocol/
+// constants.js's eddsaSupported/curve25519Supported) — using plain,
+// long-stable crypto.* feature checks rather than reading a curve name
+// list, so that logic is reproduced here directly instead of reaching
+// into ssh2's internals at all.
+const EDDSA_SUPPORTED = (() => {
+  if (typeof crypto.sign !== 'function' || typeof crypto.verify !== 'function') return false;
+  try {
+    const key = '-----BEGIN PRIVATE KEY-----\r\nMC4CAQAwBQYDK2VwBCIEIHKj+sVa9WcD'
+      + '/q2DJUJaf43Kptc8xYuUQA4bOFj9vC8T\r\n-----END PRIVATE KEY-----';
+    const data = Buffer.from('a');
+    const sig = crypto.sign(null, data, key);
+    const verified = crypto.verify(null, data, key, sig);
+    return Buffer.isBuffer(sig) && sig.length === 64 && verified === true;
+  } catch (_) {
+    return false;
+  }
+})();
+
+const CURVE25519_SUPPORTED = typeof crypto.diffieHellman === 'function'
+  && typeof crypto.generateKeyPairSync === 'function'
+  && typeof crypto.createPublicKey === 'function';
 
 function supportedKexOnly(preferred) {
-  if (HAS_CURVE25519) return preferred;
+  if (CURVE25519_SUPPORTED) return preferred;
   return preferred.filter((a) => !a.startsWith('curve25519-'));
+}
+
+function supportedServerHostKeyOnly(preferred) {
+  if (EDDSA_SUPPORTED) return preferred;
+  return preferred.filter((a) => a !== 'ssh-ed25519');
 }
 
 const MAX_CONNECTIONS_PER_HOST = 3; // Max parallel active SSH connections per remote host (safe for OpenSSH MaxStartups)
@@ -160,7 +181,7 @@ export function createRawSSHClient(config) {
             'aes128-cbc',
             '3des-cbc'
           ],
-          serverHostKey: [
+          serverHostKey: supportedServerHostKeyOnly([
             'ssh-ed25519',
             'ecdsa-sha2-nistp256',
             'ecdsa-sha2-nistp384',
@@ -169,7 +190,7 @@ export function createRawSSHClient(config) {
             'rsa-sha2-256',
             'ssh-rsa',
             'ssh-dss'
-          ],
+          ]),
           hmac: [
             'hmac-sha2-256',
             'hmac-sha2-512',
