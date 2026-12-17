@@ -27,6 +27,14 @@ interface IssueBoardModalProps {
   onClose: () => void;
 }
 
+// nana (the web deployment) and its relay server sit on an internet-isolated
+// internal network with DNS disabled, so they can never reach api.github.com —
+// only the Mac app (Electron, running on a developer's own internet-connected
+// PC) can use the issue board. Electron's default user agent always includes
+// an "Electron/" token, so this is a reliable runtime check without needing a
+// preload-exposed API (none is currently wired up).
+const isElectronApp = typeof navigator !== 'undefined' && /Electron\//.test(navigator.userAgent);
+
 // Status label -> badge color. Mirrors the 4 labels server/github-issues.js
 // recognizes (STATUS_LABELS) — anything else (a label the maintainer hasn't
 // set yet, or none at all) falls through to the default slate badge.
@@ -99,6 +107,10 @@ export const IssueBoardModal: React.FC<IssueBoardModalProps> = ({ isOpen, onClos
     if (!isOpen) return;
     setView('list');
     setSelectedIssue(null);
+    if (!isElectronApp) {
+      setConfigured(false);
+      return;
+    }
     fetchIssueBoardConfig()
       .then(res => {
         setConfigured(res.configured);
@@ -224,6 +236,19 @@ export const IssueBoardModal: React.FC<IssueBoardModalProps> = ({ isOpen, onClos
           {configured === null ? (
             <div className="flex-1 flex items-center justify-center h-full text-slate-500">
               <Loader2 className="w-5 h-5 animate-spin" />
+            </div>
+          ) : !isElectronApp ? (
+            <div className="p-6 space-y-3">
+              <div className="flex items-start gap-2 text-slate-300 text-sm">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <p>
+                  문제점 게시판은 GitHub Issues에 직접 연동되는데, 이 웹 서버(nana)는 외부 인터넷이 차단된
+                  사내망 전용 환경이라 GitHub에 연결할 수 없습니다.
+                </p>
+              </div>
+              <p className="text-xs text-slate-500">
+                문제점 등록 / 확인은 Mac 앱(Electron)에서 이용해주세요.
+              </p>
             </div>
           ) : !configured ? (
             <div className="p-6 space-y-4">
