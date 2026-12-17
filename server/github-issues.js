@@ -25,11 +25,19 @@ function statusFromLabels(labels) {
   return found || '상태 없음';
 }
 
+// Strips all whitespace, including embedded/interior newlines a paste can
+// leave behind (not just leading/trailing, which .trim() alone would miss) —
+// an HTTP header value containing a raw \n triggers Node's
+// "Invalid character in header content" error on every API call.
+function sanitizeToken(token) {
+  return String(token || '').replace(/\s+/g, '');
+}
+
 function loadToken() {
   try {
     if (fs.existsSync(TOKEN_FILE)) {
       const raw = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8'));
-      return raw.token || null;
+      return sanitizeToken(raw.token) || null;
     }
   } catch (e) {
     console.warn('[IssueBoard] Error loading token file:', e.message);
@@ -41,7 +49,7 @@ export function saveIssueBoardToken(token) {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  fs.writeFileSync(TOKEN_FILE, JSON.stringify({ token: token || '' }, null, 2), 'utf8');
+  fs.writeFileSync(TOKEN_FILE, JSON.stringify({ token: sanitizeToken(token) }, null, 2), 'utf8');
 }
 
 export function hasIssueBoardToken() {
