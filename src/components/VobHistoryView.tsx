@@ -94,6 +94,7 @@ import {
   FileVersionChainItem
 } from '../services/api';
 import { VobRelatedCrsModal } from './VobRelatedCrsModal';
+import { VobServerStatusWarning } from './VobServerStatusWarning';
 import { SSHConfig } from '../types/cr';
 
 function downloadTextFile(filename: string, content: string) {
@@ -1129,6 +1130,8 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingHistory ? 'animate-spin text-mantis-400' : ''}`} />
                 </button>
               </div>
+
+              <VobServerStatusWarning vob={selectedVob} />
 
               {history && (
                 <div className="flex flex-wrap items-center gap-2 text-[11px]">

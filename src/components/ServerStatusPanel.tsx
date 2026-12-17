@@ -2,6 +2,16 @@ import React from 'react';
 import { Activity, GitCompareArrows, Loader2, Server, X } from 'lucide-react';
 import { ServerStatus } from '../services/api';
 
+function formatRelativeTime(ts: number | null): string {
+  if (!ts) return '';
+  const seconds = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (seconds < 60) return `${seconds}초 전`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}분 전`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}시간 전`;
+}
+
 interface ServerStatusPanelProps {
   status: ServerStatus;
   onClose: () => void;
@@ -30,6 +40,35 @@ export const ServerStatusPanel: React.FC<ServerStatusPanelProps> = ({ status, on
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
+
+      {/* Per-VOB-server (ARENA/ATLAS/MARINE-style) connectivity — distinct
+          from the pool-usage bar below it: that shows LOAD on servers that
+          are reachable, this shows whether each configured server can be
+          reached AT ALL right now. Polled in the background every 30s (see
+          SSHServerHealthMonitor in server/ssh-pool.js) independent of
+          whether anyone is actively using that server. */}
+      {status.serverHealth && status.serverHealth.length > 0 && (
+        <div>
+          <div className="text-slate-400 mb-1">VOB 서버 접속 상태</div>
+          <div className="space-y-1">
+            {status.serverHealth.map(server => (
+              <div key={`${server.host}:${server.port}`} className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-slate-300">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      server.status === 'up' ? 'bg-emerald-400' : 'bg-rose-500'
+                    }`}
+                  />
+                  {server.name}
+                </span>
+                <span className={`font-mono text-[11px] ${server.status === 'up' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {server.status === 'up' ? '연결됨' : `끊김${server.lastCheckedAt ? ` · ${formatRelativeTime(server.lastCheckedAt)}` : ''}`}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* ClearCase SSH connection pool usage — the most direct signal of
           contention: an actual request waiting on a connection slot. */}
