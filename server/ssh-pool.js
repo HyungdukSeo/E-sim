@@ -5,7 +5,7 @@ import os from 'os';
 import { createRequire } from 'module';
 import { Client } from 'ssh2';
 
-const require = createRequire(import.meta.url);
+const requireFromThisModule = createRequire(import.meta.url);
 
 // ssh2 validates an exact `algorithms.*` array against what THIS Node's
 // crypto bindings can actually do, and throws on the very first entry it
@@ -32,7 +32,7 @@ let SUPPORTED_SERVER_HOST_KEY = null;
 let SUPPORTED_MAC = null;
 try {
   ({ SUPPORTED_KEX, SUPPORTED_CIPHER, SUPPORTED_SERVER_HOST_KEY, SUPPORTED_MAC } =
-    require('ssh2/lib/protocol/constants.js'));
+    requireFromThisModule('ssh2/lib/protocol/constants.js'));
 } catch (_) {
   // Older/newer ssh2 versions may not expose this internal path — fall back
   // to the fixed lists below as-is (matches pre-fix behavior, so this can
