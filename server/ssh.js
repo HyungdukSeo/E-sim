@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 import net from 'net';
 import { sshPool, createRawSSHClient } from './ssh-pool.js';
+import { isBinaryFile } from './binary-utils.js';
 
 /**
  * Clean and sanitize host string
@@ -660,6 +661,16 @@ export async function fetchFileVersionHistorySSH(configOrServers, filePath, chec
  * queue and time out before any connection is freed.
  */
 export async function fetchFileVersionsSSH(configOrServers, filePath, checkinLog = '', versionNumbers = [], options = {}) {
+  // Extension/filename check only (no I/O) — catches binaries BEFORE any SSH
+  // connection or `cat` is attempted, so a large .exe/.so never gets read
+  // into memory here regardless of which screen requested it. This is the
+  // root-cause fix for the nana OOM crash: a VOB with large same-size-looking
+  // but actually-changed binaries (bin/Linux_5.14.0_ICC/*.exe, several MB
+  // each) was fully `cat`-ed through this path when a user opened its
+  // version-history panel, with no binary check at all before this fix.
+  if (isBinaryFile(filePath.split('/').pop(), filePath)) {
+    throw new Error(`바이너리 파일은 버전 이력을 비교할 수 없습니다: ${filePath}`);
+  }
   const servers = normalizeServerList(configOrServers);
   if (servers.length === 0) {
     throw new Error('설정된 유효한 ClearCase SSH 서버가 없습니다.');
@@ -752,6 +763,11 @@ export async function fetchFileVersionsSSH(configOrServers, filePath, checkinLog
  * (VOB Affinity Learning + Fast Shell Pre-Flight Probe + Dynamic Fast Failover Across Servers)
  */
 export async function fetchFileDiffSSH(configOrServers, filePath, checkinLog = '', options = {}) {
+  // Same binary short-circuit as fetchFileVersionsSSH — catch it before any
+  // server is even contacted.
+  if (isBinaryFile(filePath.split('/').pop(), filePath)) {
+    throw new Error(`바이너리 파일은 diff를 비교할 수 없습니다: ${filePath}`);
+  }
   let servers = [];
   if (Array.isArray(configOrServers)) {
     servers = configOrServers;
