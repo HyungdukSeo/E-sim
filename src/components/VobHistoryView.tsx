@@ -88,6 +88,7 @@ import {
   fetchForcedTextFiles,
   addForcedTextFile,
   removeForcedTextFile,
+  fetchVobServerStatus,
   VobListItem,
   VobHistoryEntry,
   VobRelatedCR,
@@ -932,8 +933,10 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
 
   useEffect(() => {
     if (initialVob) {
-      setSelectedVob(initialVob);
-      loadHistory(initialVob);
+      // Routed in from elsewhere (e.g. VOB 계통도's handoff) — goes through
+      // the same down-server confirm as a direct pick from the list below,
+      // so arriving here via a different screen doesn't skip the warning.
+      handleSelectVob(initialVob);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialVob]);
@@ -979,7 +982,25 @@ export const VobHistoryView: React.FC<VobHistoryViewProps> = ({ onSelectCR, sshC
       .finally(() => setLoadingHistory(false));
   };
 
-  const handleSelectVob = (vob: string) => {
+  const handleSelectVob = async (vob: string) => {
+    // The server this VOB resolves to may be unreachable — ClearCase calls
+    // for it would then hang until each one's own timeout instead of
+    // erroring out loudly, so warn BEFORE kicking off the fetch rather than
+    // leaving the user staring at a stuck "불러오는 중..." spinner with no
+    // indication why. Still a non-blocking confirm, not a hard block, since
+    // cached/already-collected data may still display fine.
+    try {
+      const status = await fetchVobServerStatus(vob);
+      if (status.ok && status.anyDown) {
+        const downNames = status.servers.filter(s => s.status === 'down').map(s => s.name).join(', ');
+        const proceed = window.confirm(
+          `${downNames} 서버의 연결이 끊어져 있습니다. 이 VOB에 대한 조회가 멈추거나 매우 오래 걸릴 수 있습니다.\n그래도 진행하시겠습니까?`
+        );
+        if (!proceed) return;
+      }
+    } catch {
+      // Status check itself failing shouldn't block normal usage.
+    }
     setSelectedVob(vob);
     setHistory(null);
     // A CR unchecked for the PREVIOUS VOB must not silently carry over —

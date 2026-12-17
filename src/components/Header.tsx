@@ -66,7 +66,7 @@ export const Header: React.FC<HeaderProps> = ({
     : '동기화 기록 없음';
 
   return (
-    <header className="sticky top-0 z-30 glass-header px-4 lg:px-6 py-3 transition-all">
+    <header className="sticky top-0 z-[65] glass-header px-4 lg:px-6 py-3 transition-all">
       <div className="max-w-[1700px] mx-auto flex items-center justify-between gap-4">
         
         {/* Left: Branding & Total count */}

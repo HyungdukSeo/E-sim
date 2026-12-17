@@ -20,6 +20,7 @@ import {
   fetchViewList,
   fetchViewVobList,
   fetchVobHistory,
+  fetchVobServerStatus,
   ViewListItem,
   VobListItem,
   VobRelatedCR,
@@ -346,7 +347,22 @@ const ViewScopedDrilldown: React.FC<{
       .finally(() => setLoadingCrs(false));
   };
 
-  const handleSelectVob = (vob: string) => {
+  const handleSelectVob = async (vob: string) => {
+    // Same stale-server guard as VobHistoryView's handleSelectVob — warn
+    // before the fetch instead of leaving the CR list stuck on "불러오는
+    // 중..." with no indication the VOB's server is actually unreachable.
+    try {
+      const status = await fetchVobServerStatus(vob);
+      if (status.ok && status.anyDown) {
+        const downNames = status.servers.filter(s => s.status === 'down').map(s => s.name).join(', ');
+        const proceed = window.confirm(
+          `${downNames} 서버의 연결이 끊어져 있습니다. 이 VOB에 대한 조회가 멈추거나 매우 오래 걸릴 수 있습니다.\n그래도 진행하시겠습니까?`
+        );
+        if (!proceed) return;
+      }
+    } catch {
+      // Status check itself failing shouldn't block normal usage.
+    }
     setSelectedVob(vob);
     setRelatedCrs(null);
     setEntries([]);
