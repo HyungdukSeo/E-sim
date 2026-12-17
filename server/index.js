@@ -16,6 +16,7 @@ import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache
 import { sshPool, sshServerHealth } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
+import { saveIssueBoardToken, hasIssueBoardToken, listIssues, createIssue, listComments } from './github-issues.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -274,6 +275,63 @@ app.post('/api/settings', (req, res) => {
     res.json({ ok: true, message: 'Settings saved and persisted successfully', settings: mergedSettings });
   } catch (err) {
     console.error('[Save Settings Error]', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Issue board: a user-facing proxy to GitHub Issues on the project's own
+// repo — "문제점 등록/반영여부 확인" without anyone needing to leave the app
+// or understand git/GitHub. All content (title/body/comments/status) is
+// read live from GitHub on each open; nothing about an issue is cached or
+// duplicated locally. The one thing stored server-side is the PAT itself,
+// kept OUT of settings.json (which the client can read back via GET
+// /api/settings) — deliberately a separate file with no read endpoint, so
+// the token is never sent back to any client.
+app.get('/api/issue-board/config', (req, res) => {
+  res.json({ ok: true, configured: hasIssueBoardToken() });
+});
+
+app.post('/api/issue-board/config', (req, res) => {
+  try {
+    const { token } = req.body || {};
+    if (!token || !String(token).trim()) {
+      return res.status(400).json({ ok: false, error: '토큰을 입력해주세요.' });
+    }
+    saveIssueBoardToken(String(token).trim());
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[Issue Board Config Error]', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/issue-board/issues', async (req, res) => {
+  try {
+    const issues = await listIssues();
+    res.json({ ok: true, issues });
+  } catch (err) {
+    console.error('[Issue Board List Error]', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/issue-board/issues', async (req, res) => {
+  try {
+    const { title, body } = req.body || {};
+    const issue = await createIssue(title, body);
+    res.json({ ok: true, issue });
+  } catch (err) {
+    console.error('[Issue Board Create Error]', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/issue-board/issues/:number/comments', async (req, res) => {
+  try {
+    const comments = await listComments(req.params.number);
+    res.json({ ok: true, comments });
+  } catch (err) {
+    console.error('[Issue Board Comments Error]', err.message);
     res.status(500).json({ ok: false, error: err.message });
   }
 });

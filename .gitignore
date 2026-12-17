@@ -24,6 +24,7 @@ data/diff_cache/
 data/forced_text_files.json
 data/vob_full_compare_cache/
 data/vob_compare_jobs/
+data/github_issue_board.json
 server/data/cr_cache.json
 *.json.gz
 
