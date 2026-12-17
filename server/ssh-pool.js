@@ -2,7 +2,42 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { createRequire } from 'module';
 import { Client } from 'ssh2';
+
+const require = createRequire(import.meta.url);
+
+// ssh2 validates an exact `algorithms.*` array against what THIS Node's
+// crypto bindings can actually do, and throws on the very first entry it
+// doesn't recognize — aborting the whole connection before even trying the
+// algorithms listed after it. Node 10 (nana's runtime) has no curve25519
+// support in its crypto module at all (`crypto.getCurves()` doesn't list
+// it, even though its OpenSSL does), so listing 'curve25519-sha256' first
+// in a fixed kex array made every SSH connection from nana fail outright
+// with "Unsupported algorithm: curve25519-sha256" — never reaching the
+// ECDH/DH-group entries later in the same list, which nana's Node 10 CAN
+// do. Filtering each hardcoded list down to what ssh2 itself reports as
+// supported on the running Node (instead of assuming a fixed Node version)
+// fixes this without needing to special-case Node 10.
+function supportedOnly(preferred, supported) {
+  if (!Array.isArray(supported) || supported.length === 0) return preferred;
+  const supportedSet = new Set(supported);
+  const filtered = preferred.filter((a) => supportedSet.has(a));
+  return filtered.length > 0 ? filtered : preferred;
+}
+
+let SUPPORTED_KEX = null;
+let SUPPORTED_CIPHER = null;
+let SUPPORTED_SERVER_HOST_KEY = null;
+let SUPPORTED_MAC = null;
+try {
+  ({ SUPPORTED_KEX, SUPPORTED_CIPHER, SUPPORTED_SERVER_HOST_KEY, SUPPORTED_MAC } =
+    require('ssh2/lib/protocol/constants.js'));
+} catch (_) {
+  // Older/newer ssh2 versions may not expose this internal path — fall back
+  // to the fixed lists below as-is (matches pre-fix behavior, so this can
+  // only help, never regress).
+}
 
 const MAX_CONNECTIONS_PER_HOST = 3; // Max parallel active SSH connections per remote host (safe for OpenSSH MaxStartups)
 const IDLE_TIMEOUT_MS = 60 * 1000;  // 60s idle timeout before closing unused SSH sockets
@@ -108,7 +143,7 @@ export function createRawSSHClient(config) {
         keepaliveInterval: 10000,
         keepaliveCountMax: 3,
         algorithms: {
-          kex: [
+          kex: supportedOnly([
             'curve25519-sha256',
             'curve25519-sha256@libssh.org',
             'ecdh-sha2-nistp256',
@@ -119,8 +154,8 @@ export function createRawSSHClient(config) {
             'diffie-hellman-group1-sha1',
             'diffie-hellman-group-exchange-sha256',
             'diffie-hellman-group-exchange-sha1'
-          ],
-          cipher: [
+          ], SUPPORTED_KEX),
+          cipher: supportedOnly([
             'aes128-ctr',
             'aes192-ctr',
             'aes256-ctr',
@@ -130,8 +165,8 @@ export function createRawSSHClient(config) {
             'aes192-cbc',
             'aes128-cbc',
             '3des-cbc'
-          ],
-          serverHostKey: [
+          ], SUPPORTED_CIPHER),
+          serverHostKey: supportedOnly([
             'ssh-ed25519',
             'ecdsa-sha2-nistp256',
             'ecdsa-sha2-nistp384',
@@ -140,14 +175,14 @@ export function createRawSSHClient(config) {
             'rsa-sha2-256',
             'ssh-rsa',
             'ssh-dss'
-          ],
-          hmac: [
+          ], SUPPORTED_SERVER_HOST_KEY),
+          hmac: supportedOnly([
             'hmac-sha2-256',
             'hmac-sha2-512',
             'hmac-sha1',
             'hmac-md5',
             'hmac-sha1-96'
-          ]
+          ], SUPPORTED_MAC)
         }
       });
   });
