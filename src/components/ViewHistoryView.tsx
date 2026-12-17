@@ -26,6 +26,7 @@ import {
   VobHistoryEntry
 } from '../services/api';
 import { FileVersionChainPanel } from './VobHistoryView';
+import { VobServerStatusWarning } from './VobServerStatusWarning';
 import { isBinaryFile, isDirectoryElement } from '../utils/fileUtils';
 import { SSHConfig } from '../types/cr';
 
@@ -446,6 +447,9 @@ const ViewScopedDrilldown: React.FC<{
               <span className="text-[11px] font-mono text-slate-500 ml-auto">
                 {filteredCrs ? `${filteredCrs.length.toLocaleString()}건 CR` : ''}
               </span>
+            </div>
+            <div className="px-3.5 pt-2.5 shrink-0">
+              <VobServerStatusWarning vob={selectedVob} />
             </div>
             <div className="p-2 border-b border-slate-800 shrink-0">
               <div className="relative">

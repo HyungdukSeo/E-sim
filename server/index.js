@@ -10,10 +10,10 @@ import { exec } from 'child_process';
 import { fileURLToPath } from 'url';
 import { syncMantisData, getLocalDatabase, reloadDatabase, importDatabase, fetchCRPageDetails, isNonCrRecord, DB_FILE, META_FILE, DATA_DIR } from './sync.js';
 import { processAiQuery, analyzeSingleCRDiff, compareMultipleCRDiffs, generateCRKnowledge, saveCRKnowledge, batchGenerateKnowledge } from './ai.js';
-import { testSSHConnection, fetchFileDiffSSH, fetchFileVersionHistorySSH, fetchFileVersionsSSH } from './ssh.js';
+import { testSSHConnection, fetchFileDiffSSH, fetchFileVersionHistorySSH, fetchFileVersionsSSH, getVobServerAffinityByName } from './ssh.js';
 import { getClaudeModels, getAntigravityModels, getCodexModels, getOmniRouteModels, getAIProvidersStatus, checkOmniRouteStatus, findCommandPath } from './cli-models.js';
 import { getCRDiffCache, getCRDiffCacheAsync, saveCRDiffCache, deleteCRDiffCache, fetchAndCacheCRDiff, getDiffCacheStats, initCacheIndex, batchIndexDiffs, backgroundDiffIndexer, getVobList, getVobHistory, getViewList, getViewVobList, compareVobs, compareVobsFull, mapFileVersionsToCRs, pruneToCurrentGeneration, isBinaryFile, prewarmDiffCacheWorkers, auditAndCollectVob, loadForcedTextFiles, addForcedTextFile, removeForcedTextFile, isForcedTextFile } from './diff-cache.js';
-import { sshPool } from './ssh-pool.js';
+import { sshPool, sshServerHealth } from './ssh-pool.js';
 import { searchCRs } from './search.js';
 import { buildVobTree } from './vob-tree.js';
 
@@ -263,6 +263,11 @@ app.post('/api/settings', (req, res) => {
     } else if (mergedSettings.ssh) {
       backgroundDiffIndexer.updateSSHConfig(mergedSettings.ssh);
     }
+    // Re-check health right away on save instead of waiting up to 30s for
+    // the next scheduled tick — a server just added/edited/re-enabled
+    // should reflect its real status promptly rather than show stale
+    // "unknown"/old state until the next poll.
+    sshServerHealth.checkAll(activeServers.length > 0 ? activeServers : (mergedSettings.ssh ? [mergedSettings.ssh] : [])).catch(() => {});
     if (mergedSettings.diffConcurrency) {
       backgroundDiffIndexer.setConcurrency(mergedSettings.diffConcurrency);
     }
@@ -365,7 +370,8 @@ app.get('/api/presence/status', (req, res) => {
       activeWorkers: indexer.activeWorkers,
       percentage: indexer.percentage
     },
-    activeVobCompareJobs
+    activeVobCompareJobs,
+    serverHealth: sshServerHealth.getAllStatuses()
   });
 });
 
@@ -933,6 +939,13 @@ function resolveAllSSHServers(reqServers, reqSsh) {
   return Array.from(map.values());
 }
 
+// Background per-server UP/DOWN health polling — backs the "서버별 접속
+// 상태" indicator in the header and the stale-data warning in the VOB
+// views. Reads disk-persisted servers only (resolveAllSSHServers(null,
+// null) — no per-request overrides) since this runs independently of any
+// particular HTTP request.
+sshServerHealth.start(() => resolveAllSSHServers(null, null), 30000);
+
 // 10. ClearCase SSH File Diff
 app.post('/api/ssh/diff', async (req, res) => {
   try {
@@ -1060,6 +1073,28 @@ app.get('/api/diff-cache/vobs/:vob/history', async (req, res) => {
     res.json({ ok: true, ...history });
   } catch (err) {
     console.error(`[VobHistory Error: ${req.params.vob}]`, err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Which ClearCase server(s) this VOB was last successfully fetched from, and
+// whether any of them currently look down — backs the "이 VOB 서버는 지금
+// 연결이 끊어져 있습니다" staleness warning in VobHistoryView/ViewHistoryView/
+// VobCompareView/VobLineageTreeView. Best-effort: a VOB this session hasn't
+// fetched anything from yet has no affinity recorded, so `servers` comes back
+// empty rather than guessing — the caller should treat "no info" differently
+// from "confirmed down".
+app.get('/api/diff-cache/vobs/:vob/server-status', (req, res) => {
+  try {
+    const hosts = getVobServerAffinityByName(req.params.vob);
+    const allHealth = sshServerHealth.getAllStatuses();
+    const servers = hosts.map(host => {
+      const health = allHealth.find(h => h.host === host);
+      return health || { host, name: host, status: 'unknown', lastCheckedAt: null, lastError: null };
+    });
+    const anyDown = servers.some(s => s.status === 'down');
+    res.json({ ok: true, servers, anyDown });
+  } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });

@@ -37,6 +37,7 @@ import {
 import { SideBySideDiffViewer } from './SideBySideDiffViewer';
 import { VobCompareFullPanel } from './VobCompareFullPanel';
 import { FileVersionChainPanel } from './VobHistoryView';
+import { VobServerStatusWarning } from './VobServerStatusWarning';
 import { CompareTreeNode, buildCompareTree, sortedChildKeys, countTreeFiles } from '../utils/compareTree';
 import { SSHConfig } from '../types/cr';
 import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
@@ -651,6 +652,13 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
             {refreshMessage}
           </div>
         )}
+
+        {/* Each side can resolve to a different ClearCase server, so warn
+            per-VOB rather than once for the whole comparison. */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <VobServerStatusWarning vob={vobA} />
+          <VobServerStatusWarning vob={vobB} />
+        </div>
 
         {compareMode === 'quick' && (
           <div className="flex items-center gap-2">

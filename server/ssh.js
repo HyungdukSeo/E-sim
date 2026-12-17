@@ -168,6 +168,30 @@ function markVobServerAffinity(vobKey, host) {
   }
 }
 
+// Read-only lookup for the frontend's VOB-stale-data warning: "this VOB was
+// last successfully fetched from host X" — cross-referenced by the caller
+// against sshServerHealth's UP/DOWN state to decide whether to warn.
+// Deliberately NOT exposing the full map or the serverMissingVobCache here:
+// those are internal search-order-optimization state with different
+// semantics (see the comment on SSHServerHealthMonitor in ssh-pool.js) and
+// shouldn't leak into a public-facing API's contract.
+//
+// vobServerAffinity is keyed by extractVobKey's compound "parentDir/vobName"
+// form (e.g. "REL/SSW_KTC4_50A"), but the VOB-centric views only have the
+// bare VOB name (e.g. "SSW_KTC4_50A" — see diff-cache.js's extractVobFromPath,
+// a different, coarser extraction used throughout getVobHistory/getVobList).
+// Matching by key-ends-with-"/"+vobName (or equals it, for the rare
+// single-segment key) bridges the two without needing every call site to
+// agree on one path-parsing convention.
+export function getVobServerAffinityByName(vobName) {
+  if (!vobName) return [];
+  const hosts = new Set();
+  for (const [key, host] of vobServerAffinity.entries()) {
+    if (key === vobName || key.endsWith(`/${vobName}`)) hosts.add(host);
+  }
+  return Array.from(hosts);
+}
+
 function markServerMissingVob(host, vobKey) {
   if (vobKey && host) {
     serverMissingVobCache.set(`${host}:${vobKey}`, Date.now());

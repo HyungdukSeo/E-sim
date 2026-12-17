@@ -543,3 +543,103 @@ class SSHConnectionPool {
 }
 
 export const sshPool = new SSHConnectionPool();
+
+// Per-server UP/DOWN health tracking, backing the "서버별 접속 상태" indicator
+// in the header and the "이 VOB 서버는 지금 연결이 끊어져 있습니다" staleness
+// warning in the VOB-centric views. Deliberately separate from both
+// getPoolStatus() (connection-pool LOAD, not reachability) and ssh.js's
+// vobServerAffinity/serverMissingVobCache (VOB-locality caches whose
+// "missing" state conflates "VOB isn't mounted here" with "host is
+// unreachable" — see fetchFileDiffSSH's catch-all, which marks a VOB
+// missing on ANY error including connection failures. That ambiguity is
+// fine for its own purpose (search-order optimization) but wrong for a
+// literal is-this-server-up signal, so this tracks connectivity directly
+// instead of trying to repurpose that cache).
+class SSHServerHealthMonitor {
+  constructor() {
+    this.health = new Map(); // hostKey -> { name, host, port, status: 'up'|'down'|'unknown', lastCheckedAt, lastSuccessAt, lastFailureAt, lastError }
+    this.timer = null;
+  }
+
+  _hostKeyFor(config) {
+    return getHostKey(config);
+  }
+
+  getStatus(config) {
+    return this.health.get(this._hostKeyFor(config)) || null;
+  }
+
+  getAllStatuses() {
+    return Array.from(this.health.values());
+  }
+
+  async _checkOne(config) {
+    const hostKey = this._hostKeyFor(config);
+    const prev = this.health.get(hostKey);
+    const base = {
+      name: config.name || config.host,
+      host: config.host,
+      port: parseInt(config.port, 10) || 22
+    };
+
+    // A plain TCP+SSH-handshake connect is enough to prove the server is
+    // reachable and speaking SSH — no command execution needed (that would
+    // also require valid credentials, which is a separate concern from
+    // "is the box up"), and it bypasses sshPool entirely so a health check
+    // never consumes one of the limited pooled connection slots real user
+    // requests are queuing for.
+    try {
+      const conn = await createRawSSHClient(config);
+      try { conn.end(); } catch (_) {}
+      try { conn.destroy(); } catch (_) {}
+      this.health.set(hostKey, {
+        ...base,
+        status: 'up',
+        lastCheckedAt: Date.now(),
+        lastSuccessAt: Date.now(),
+        lastFailureAt: prev?.lastFailureAt ?? null,
+        lastError: null
+      });
+    } catch (err) {
+      this.health.set(hostKey, {
+        ...base,
+        status: 'down',
+        lastCheckedAt: Date.now(),
+        lastSuccessAt: prev?.lastSuccessAt ?? null,
+        lastFailureAt: Date.now(),
+        lastError: err.message
+      });
+    }
+  }
+
+  async checkAll(configs) {
+    const enabled = (configs || []).filter(c => c && c.host && c.enabled !== false);
+    // Drop entries for servers no longer configured so a removed/renamed
+    // server doesn't linger forever as a stale "down" badge.
+    const liveKeys = new Set(enabled.map(c => this._hostKeyFor(c)));
+    for (const key of this.health.keys()) {
+      if (!liveKeys.has(key)) this.health.delete(key);
+    }
+    await Promise.all(enabled.map(c => this._checkOne(c)));
+  }
+
+  start(getConfigs, intervalMs = 30000) {
+    if (this.timer) return;
+    const tick = () => {
+      try {
+        const configs = getConfigs();
+        this.checkAll(configs).catch(() => {});
+      } catch (_) {}
+    };
+    tick(); // first check immediately rather than waiting a full interval
+    this.timer = setInterval(tick, intervalMs);
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+}
+
+export const sshServerHealth = new SSHServerHealthMonitor();

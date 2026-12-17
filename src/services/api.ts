@@ -124,6 +124,18 @@ export interface ServerStatus {
     done: number;
     total: number;
   }>;
+  serverHealth: SSHServerHealth[];
+}
+
+export interface SSHServerHealth {
+  name: string;
+  host: string;
+  port: number;
+  status: 'up' | 'down';
+  lastCheckedAt: number | null;
+  lastSuccessAt: number | null;
+  lastFailureAt: number | null;
+  lastError: string | null;
 }
 
 // Combined presence + load snapshot — see the matching comment on
@@ -441,6 +453,18 @@ export async function fetchVobHistory(vob: string, viewTag?: string | null): Pro
   const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/history`, {
     params: viewTag ? { viewTag } : undefined
   });
+  return resp.data;
+}
+
+// Which ClearCase server(s) this VOB was last fetched from, and whether any
+// of them look down right now — backs the stale-data warning banner shown
+// when a user picks a VOB whose server has lost connectivity.
+export async function fetchVobServerStatus(vob: string): Promise<{
+  ok: boolean;
+  servers: Array<{ host: string; name: string; status: 'up' | 'down' | 'unknown'; lastError: string | null }>;
+  anyDown: boolean;
+}> {
+  const resp = await axios.get(`${API_BASE}/diff-cache/vobs/${encodeURIComponent(vob)}/server-status`);
   return resp.data;
 }
 
