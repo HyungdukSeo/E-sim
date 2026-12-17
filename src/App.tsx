@@ -140,6 +140,29 @@ export function App() {
     });
   }, [loadData]);
 
+  // Open a CR straight from a shared link (?crid=...), e.g. pasted from the
+  // "공유" button in CRDetailModal into another chat/browser. Runs once
+  // allCrs finishes loading since the crid needs to be looked up in it; the
+  // query param is then stripped from the URL so closing/reopening the
+  // modal, or a later reload, doesn't keep re-triggering the same deep link.
+  useEffect(() => {
+    if (allCrs.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const sharedCrid = params.get('crid');
+    if (!sharedCrid) return;
+
+    const target = allCrs.find(c => c.crid === sharedCrid);
+    if (target) {
+      switchTab('search');
+      setSelectedCR(target);
+    }
+
+    params.delete('crid');
+    const newSearch = params.toString();
+    const newUrl = `${window.location.pathname}${newSearch ? `?${newSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', newUrl);
+  }, [allCrs]);
+
   // Real-time diff worker polling for menu bar sub-header progress banner
   const [diffWorkerStatus, setDiffWorkerStatus] = useState<DiffWorkerStatus | null>(null);
 

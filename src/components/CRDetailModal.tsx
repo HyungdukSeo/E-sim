@@ -23,7 +23,8 @@ import {
   RotateCcw,
   RefreshCw,
   Trash2,
-  Paperclip
+  Paperclip,
+  Share2
 } from 'lucide-react';
 import { CRItem, SSHConfig, AppSettings } from '../types/cr';
 import { SimilarCRs } from './SimilarCRs';
@@ -215,6 +216,11 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
     }
   };
 
+  // Deep link straight to this CR — pasted into another browser tab/chat,
+  // opening it auto-selects the same CR (see the ?crid= reader in App.tsx).
+  const shareLink = `${window.location.origin}${window.location.pathname}?crid=${crItem.crid}`;
+  const handleShare = () => handleCopy(shareLink, 'share');
+
   const getStatusBadgeClass = (status: string) => {
     const s = status.toLowerCase();
     if (s.includes('open')) return 'badge-status-opened';
@@ -299,6 +305,15 @@ export const CRDetailModal: React.FC<CRDetailModalProps> = ({
             title="CRID 복사"
           >
             {copiedField === 'crid' ? <Check className="w-4 h-4 text-mantis-400" /> : <Copy className="w-4 h-4" />}
+          </button>
+
+          {/* Share — copies a link that opens this exact CR when pasted/opened elsewhere */}
+          <button
+            onClick={handleShare}
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-sky-400 transition-colors"
+            title="이 CR 바로가기 링크 복사"
+          >
+            {copiedField === 'share' ? <Check className="w-4 h-4 text-mantis-400" /> : <Share2 className="w-4 h-4" />}
           </button>
 
           {/* Refresh from Mantis live */}
