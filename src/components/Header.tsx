@@ -14,12 +14,14 @@ import {
   Network,
   Eye,
   GitCompareArrows,
-  Users
+  Users,
+  MessageSquareText
 } from 'lucide-react';
 import { SyncMeta, ActiveTab } from '../types/cr';
 import { ServerStatus } from '../services/api';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { ServerStatusPanel } from './ServerStatusPanel';
+import { IssueBoardModal } from './IssueBoardModal';
 
 interface HeaderProps {
   meta: SyncMeta;
@@ -54,6 +56,7 @@ export const Header: React.FC<HeaderProps> = ({
   serverStatus
 }) => {
   const [statusPanelOpen, setStatusPanelOpen] = useState(false);
+  const [issueBoardOpen, setIssueBoardOpen] = useState(false);
   // Format last sync time nicely
   const formattedSyncTime = meta.lastSyncTime
     ? new Date(meta.lastSyncTime).toLocaleTimeString('ko-KR', {
@@ -285,6 +288,16 @@ export const Header: React.FC<HeaderProps> = ({
             <ExternalLink className="w-3.5 h-3.5" />
           </a>
 
+          {/* Issue Board Button — GitHub Issues-backed "문제점 등록/반영여부
+              확인" board, kept left of Settings per request. */}
+          <button
+            onClick={() => setIssueBoardOpen(true)}
+            className="p-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800 text-xs font-medium transition-all"
+            title="문제점 등록 / 반영여부 확인"
+          >
+            <MessageSquareText className="w-4 h-4" />
+          </button>
+
           {/* Settings Button */}
           <button
             onClick={onOpenSettings}
@@ -296,6 +309,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
       </div>
+      <IssueBoardModal isOpen={issueBoardOpen} onClose={() => setIssueBoardOpen(false)} />
     </header>
   );
 };

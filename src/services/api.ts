@@ -826,3 +826,51 @@ export async function removeForcedTextFile(filePath: string, fileName?: string):
   const resp = await axios.delete(`${API_BASE}/diff-cache/forced-text-files`, { data: { filePath, fileName } });
   return resp.data?.files || [];
 }
+
+// Issue board: a GitHub-Issues-backed "문제점 등록/반영여부 확인" board the
+// user opens from the header — all content (title/body/status/comments) is
+// read live from GitHub on each fetch, never cached server-side.
+export interface IssueBoardItem {
+  number: number;
+  title: string;
+  body: string;
+  state: 'open' | 'closed';
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  commentCount: number;
+  htmlUrl: string;
+}
+
+export interface IssueBoardComment {
+  id: number;
+  author: string;
+  authorAvatar: string | null;
+  body: string;
+  createdAt: string;
+}
+
+export async function fetchIssueBoardConfig(): Promise<{ ok: boolean; configured: boolean }> {
+  const resp = await axios.get(`${API_BASE}/issue-board/config`);
+  return resp.data;
+}
+
+export async function saveIssueBoardToken(token: string): Promise<{ ok: boolean; error?: string }> {
+  const resp = await axios.post(`${API_BASE}/issue-board/config`, { token });
+  return resp.data;
+}
+
+export async function fetchIssueBoardIssues(): Promise<{ ok: boolean; issues: IssueBoardItem[] }> {
+  const resp = await axios.get(`${API_BASE}/issue-board/issues`);
+  return resp.data;
+}
+
+export async function createIssueBoardIssue(title: string, body: string): Promise<{ ok: boolean; issue?: IssueBoardItem; error?: string }> {
+  const resp = await axios.post(`${API_BASE}/issue-board/issues`, { title, body });
+  return resp.data;
+}
+
+export async function fetchIssueBoardComments(issueNumber: number): Promise<{ ok: boolean; comments: IssueBoardComment[] }> {
+  const resp = await axios.get(`${API_BASE}/issue-board/issues/${issueNumber}/comments`);
+  return resp.data;
+}
