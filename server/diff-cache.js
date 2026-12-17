@@ -7,6 +7,9 @@ import { fetchFileDiffSSH, findCheckinLogEntry } from './ssh.js';
 import { sshPool } from './ssh-pool.js';
 import { DATA_DIR, ROOT_DIR } from './paths.js';
 import { toLiteCache, getLiteMetaPath } from './cache-lite.js';
+import { loadForcedTextFiles, saveForcedTextFiles, isForcedTextFile, isBinaryFile, BINARY_FILE_RE } from './binary-utils.js';
+
+export { loadForcedTextFiles, saveForcedTextFiles, isForcedTextFile, isBinaryFile, BINARY_FILE_RE };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -220,54 +223,15 @@ export function initCacheIndex(forceReset = false) {
   }
 }
 
-let forcedTextFilesSet = new Set();
-const FORCED_TEXT_PATH = path.join(DATA_DIR, 'forced_text_files.json');
-
-export function loadForcedTextFiles() {
-  try {
-    if (fs.existsSync(FORCED_TEXT_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(FORCED_TEXT_PATH, 'utf8'));
-      if (Array.isArray(raw)) {
-        forcedTextFilesSet = new Set(raw.map(s => String(s).trim().toLowerCase()).filter(Boolean));
-      }
-    }
-  } catch (e) {
-    console.warn('[DiffCache] Error loading forced_text_files.json:', e.message);
-  }
-  return Array.from(forcedTextFilesSet);
-}
-
-export function saveForcedTextFiles(files) {
-  try {
-    const list = Array.from(new Set((files || []).map(s => String(s).trim().toLowerCase()).filter(Boolean)));
-    fs.writeFileSync(FORCED_TEXT_PATH, JSON.stringify(list, null, 2), 'utf8');
-    forcedTextFilesSet = new Set(list);
-    return list;
-  } catch (e) {
-    console.error('[DiffCache] Error saving forced_text_files.json:', e.message);
-    throw e;
-  }
-}
-
-export function isForcedTextFile(fileName, filePath = '') {
-  if (forcedTextFilesSet.size === 0) {
-    loadForcedTextFiles();
-  }
-  const fn = (fileName || '').toLowerCase().trim();
-  const fp = (filePath || '').toLowerCase().trim();
-  const base = (fp.split('/').pop() || fn).toLowerCase();
-  return forcedTextFilesSet.has(fn) || forcedTextFilesSet.has(fp) || forcedTextFilesSet.has(base);
-}
-
 export function addForcedTextFile(filePath, fileName, crid) {
-  loadForcedTextFiles();
+  const current = new Set(loadForcedTextFiles());
   const candidates = [filePath, fileName].filter(Boolean).map(s => String(s).trim().toLowerCase());
   for (const c of candidates) {
-    forcedTextFilesSet.add(c);
+    current.add(c);
     const base = c.split('/').pop();
-    if (base) forcedTextFilesSet.add(base);
+    if (base) current.add(base);
   }
-  const saved = saveForcedTextFiles(Array.from(forcedTextFilesSet));
+  const saved = saveForcedTextFiles(Array.from(current));
 
   // If crid provided, clean up any status: 'binary' in diff_cache/{crid}.json
   if (crid) {
@@ -303,27 +267,14 @@ export function addForcedTextFile(filePath, fileName, crid) {
 }
 
 export function removeForcedTextFile(filePath, fileName) {
-  loadForcedTextFiles();
+  const current = new Set(loadForcedTextFiles());
   const candidates = [filePath, fileName].filter(Boolean).map(s => String(s).trim().toLowerCase());
   for (const c of candidates) {
-    forcedTextFilesSet.delete(c);
+    current.delete(c);
     const base = c.split('/').pop();
-    if (base) forcedTextFilesSet.delete(base);
+    if (base) current.delete(base);
   }
-  return saveForcedTextFiles(Array.from(forcedTextFilesSet));
-}
-
-export const BINARY_FILE_RE = /\.(so|a|o|exe|dll|dylib|bin|class|jar|war|ear|tar|gz|tgz|zip|7z|rar|iso|img|rpm|deb|png|jpg|jpeg|gif|bmp|ico|pdf)(\.\d+)*$/i;
-
-export function isBinaryFile(fileName, filePath = '') {
-  if (isForcedTextFile(fileName, filePath)) {
-    return false;
-  }
-  const target = (fileName || filePath || '').toLowerCase().trim();
-  if (!target) return false;
-  const base = target.split('/').pop() || target;
-  if (base === 'xxxx' || target === 'xxxx') return true;
-  return BINARY_FILE_RE.test(base);
+  return saveForcedTextFiles(Array.from(current));
 }
 
 const BINARY_EXTS = new Set([

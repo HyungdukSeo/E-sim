@@ -42,6 +42,7 @@ import { VobServerStatusWarning } from './VobServerStatusWarning';
 import { CompareTreeNode, buildCompareTree, sortedChildKeys, countTreeFiles } from '../utils/compareTree';
 import { SSHConfig } from '../types/cr';
 import { decodeBase64WithEncoding, detectEncoding } from '../utils/encoding';
+import { isBinaryFile } from '../utils/fileUtils';
 
 interface VobCompareViewProps {
   sshConfig?: SSHConfig;
@@ -922,7 +923,14 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                       <option value="utf-8" className="bg-slate-900 text-slate-200">UTF-8</option>
                     </select>
                   </div>
-                  {selectedFile.a.absolutePath && (
+                  {/* Binary files never got here via a content read in the first
+                      place (see handleSelectFile) but the history button still
+                      opens a SEPARATE fetch for the file's full version chain —
+                      hiding it for binaries stops that fetch from ever being
+                      triggered, which is what the SSH-side OOM crash traced
+                      back to (large same-size .exe pairs fully cat'd with no
+                      binary check at that layer). */}
+                  {selectedFile.a.absolutePath && !isBinaryFile(undefined, selectedFile.a.absolutePath) && (
                     <button
                       onClick={() => setHistorySide({ side: 'a', filePath: selectedFile.a.absolutePath!, checkinLog: selectedFile.a.checkinLog })}
                       className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-rose-900/30 hover:bg-rose-900/50 text-rose-300 border border-rose-700/50 cursor-pointer"
@@ -930,7 +938,7 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
                       <History className="w-3 h-3" />A 버전 이력
                     </button>
                   )}
-                  {selectedFile.b.absolutePath && (
+                  {selectedFile.b.absolutePath && !isBinaryFile(undefined, selectedFile.b.absolutePath) && (
                     <button
                       onClick={() => setHistorySide({ side: 'b', filePath: selectedFile.b.absolutePath!, checkinLog: selectedFile.b.checkinLog })}
                       className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-lg bg-emerald-900/30 hover:bg-emerald-900/50 text-emerald-300 border border-emerald-700/50 cursor-pointer"
