@@ -2,10 +2,8 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { createRequire } from 'module';
+import crypto from 'crypto';
 import { Client } from 'ssh2';
-
-const requireFromThisModule = createRequire(import.meta.url);
 
 // ssh2 validates an exact `algorithms.*` array against what THIS Node's
 // crypto bindings can actually do, and throws on the very first entry it
@@ -16,27 +14,23 @@ const requireFromThisModule = createRequire(import.meta.url);
 // in a fixed kex array made every SSH connection from nana fail outright
 // with "Unsupported algorithm: curve25519-sha256" — never reaching the
 // ECDH/DH-group entries later in the same list, which nana's Node 10 CAN
-// do. Filtering each hardcoded list down to what ssh2 itself reports as
-// supported on the running Node (instead of assuming a fixed Node version)
-// fixes this without needing to special-case Node 10.
-function supportedOnly(preferred, supported) {
-  if (!Array.isArray(supported) || supported.length === 0) return preferred;
-  const supportedSet = new Set(supported);
-  const filtered = preferred.filter((a) => supportedSet.has(a));
-  return filtered.length > 0 ? filtered : preferred;
-}
+// do.
+//
+// An earlier version of this fix filtered the lists against ssh2's own
+// internal SUPPORTED_KEX/etc constants (via createRequire(import.meta.url)
+// + require('ssh2/lib/protocol/constants.js')), but createRequire doesn't
+// exist in Node 10's `module` module at all (added in Node 12.2) — that
+// version crashed the ENTIRE server on startup on nana ("TypeError:
+// (0, _module.createRequire) is not a function"), confirmed live and
+// rolled back immediately. crypto.getCurves() is used instead: it's a
+// plain public Node API that has existed since well before Node 10, so it
+// can't reintroduce the same crash on an old runtime.
+const NODE_CURVES = new Set(crypto.getCurves());
+const HAS_CURVE25519 = NODE_CURVES.has('x25519') || NODE_CURVES.has('curve25519');
 
-let SUPPORTED_KEX = null;
-let SUPPORTED_CIPHER = null;
-let SUPPORTED_SERVER_HOST_KEY = null;
-let SUPPORTED_MAC = null;
-try {
-  ({ SUPPORTED_KEX, SUPPORTED_CIPHER, SUPPORTED_SERVER_HOST_KEY, SUPPORTED_MAC } =
-    requireFromThisModule('ssh2/lib/protocol/constants.js'));
-} catch (_) {
-  // Older/newer ssh2 versions may not expose this internal path — fall back
-  // to the fixed lists below as-is (matches pre-fix behavior, so this can
-  // only help, never regress).
+function supportedKexOnly(preferred) {
+  if (HAS_CURVE25519) return preferred;
+  return preferred.filter((a) => !a.startsWith('curve25519-'));
 }
 
 const MAX_CONNECTIONS_PER_HOST = 3; // Max parallel active SSH connections per remote host (safe for OpenSSH MaxStartups)
@@ -143,7 +137,7 @@ export function createRawSSHClient(config) {
         keepaliveInterval: 10000,
         keepaliveCountMax: 3,
         algorithms: {
-          kex: supportedOnly([
+          kex: supportedKexOnly([
             'curve25519-sha256',
             'curve25519-sha256@libssh.org',
             'ecdh-sha2-nistp256',
@@ -154,8 +148,8 @@ export function createRawSSHClient(config) {
             'diffie-hellman-group1-sha1',
             'diffie-hellman-group-exchange-sha256',
             'diffie-hellman-group-exchange-sha1'
-          ], SUPPORTED_KEX),
-          cipher: supportedOnly([
+          ]),
+          cipher: [
             'aes128-ctr',
             'aes192-ctr',
             'aes256-ctr',
@@ -165,8 +159,8 @@ export function createRawSSHClient(config) {
             'aes192-cbc',
             'aes128-cbc',
             '3des-cbc'
-          ], SUPPORTED_CIPHER),
-          serverHostKey: supportedOnly([
+          ],
+          serverHostKey: [
             'ssh-ed25519',
             'ecdsa-sha2-nistp256',
             'ecdsa-sha2-nistp384',
@@ -175,14 +169,14 @@ export function createRawSSHClient(config) {
             'rsa-sha2-256',
             'ssh-rsa',
             'ssh-dss'
-          ], SUPPORTED_SERVER_HOST_KEY),
-          hmac: supportedOnly([
+          ],
+          hmac: [
             'hmac-sha2-256',
             'hmac-sha2-512',
             'hmac-sha1',
             'hmac-md5',
             'hmac-sha1-96'
-          ], SUPPORTED_MAC)
+          ]
         }
       });
   });
