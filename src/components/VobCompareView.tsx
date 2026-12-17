@@ -30,6 +30,7 @@ import {
   startVobCompare,
   fetchVobCompareProgress,
   fetchVobCompareFile,
+  fetchVobServerStatus,
   VobListItem,
   VobTreeFlatNode,
   VobCompareFile
@@ -456,6 +457,25 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
 
   const handleCompare = async () => {
     if (!vobA || !vobB || vobA === vobB) return;
+    // A VOB whose server is down won't error out loudly — ClearCase calls
+    // for it just hang until each one's own timeout, so without this the
+    // "비교 중..." counter would sit frozen with no indication why. Warn and
+    // let the user decide whether to proceed (the other VOB's side may
+    // still complete, or the whole thing may time out slowly either way).
+    const [statusA, statusB] = await Promise.all([
+      fetchVobServerStatus(vobA).catch(() => null),
+      fetchVobServerStatus(vobB).catch(() => null)
+    ]);
+    const downServerNames = [
+      ...(statusA?.ok ? statusA.servers.filter(s => s.status === 'down').map(s => `${vobA}(${s.name})`) : []),
+      ...(statusB?.ok ? statusB.servers.filter(s => s.status === 'down').map(s => `${vobB}(${s.name})`) : [])
+    ];
+    if (downServerNames.length > 0) {
+      const proceed = window.confirm(
+        `${downServerNames.join(', ')} 서버의 연결이 끊어져 있습니다. 이 VOB에 대한 조회가 멈추거나 매우 오래 걸릴 수 있습니다.\n그래도 비교를 진행하시겠습니까?`
+      );
+      if (!proceed) return;
+    }
     pollStopRef.current = false;
     setComparing(true);
     setCompareError(null);
