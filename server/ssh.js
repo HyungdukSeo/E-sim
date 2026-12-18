@@ -1279,3 +1279,101 @@ export async function readLiveFileContentSSH(configOrServers, absolutePath, pref
   }
   throw new Error(`파일(${absolutePath})을 어느 서버에서도 읽지 못했습니다:\n` + attemptedErrors.map(e => `• ${e}`).join('\n'));
 }
+
+/**
+ * Reads many files' current LIVE content in ONE SSH round-trip per server,
+ * instead of readLiveFileContentSSH's one-exec-per-file. compareVobsFull can
+ * end up calling readLiveFileContentSSH for thousands of same-size files
+ * across a large VOB pair, and even with the connection pool reusing TCP/SSH
+ * sessions, each file still pays for its own exec channel open + command
+ * dispatch + stream teardown — that per-file fixed cost is what this
+ * collapses into a single exec that base64-encodes every file in the batch
+ * back-to-back, each wrapped in BEGIN/END markers carrying its index, so the
+ * output can be split back apart losslessly (base64 has no raw delimiter
+ * collision risk, unlike concatenating raw file bytes with a text marker).
+ *
+ * Returns a Map<absolutePath, string|null> — null for any path that failed
+ * ("No such file" or VOB-not-mounted-here), exactly like
+ * readLiveFileContentSSH's per-file failure handling, so a batch member
+ * missing on this host can fall through to retry on the next preferredHost
+ * without aborting the whole batch's other members.
+ */
+export async function readLiveFileContentsBatchSSH(configOrServers, absolutePaths, preferredHost = null) {
+  const result = new Map();
+  if (absolutePaths.length === 0) return result;
+
+  let servers = normalizeServerList(configOrServers);
+  if (servers.length === 0) {
+    throw new Error('설정된 유효한 ClearCase SSH 서버가 없습니다.');
+  }
+  if (preferredHost) {
+    servers = [...servers].sort((a, b) => (a.host === preferredHost ? -1 : 0) - (b.host === preferredHost ? -1 : 0));
+  }
+
+  const envPrefix = 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:/usr/local/bin:/usr/bin:/bin:$PATH;';
+  let remaining = absolutePaths.slice();
+  const attemptedErrors = [];
+
+  for (const server of servers) {
+    if (remaining.length === 0) break;
+    let handle;
+    try {
+      handle = await sshPool.acquire(server, { priority: 'normal', timeout: 15000 });
+      // Each file prints a BEGIN marker with its own index, its base64 body
+      // (independent of whether cat/base64 succeeded — a missing file just
+      // yields an error line instead of base64), then an END marker. The END
+      // marker matters: a legitimately empty file (0 bytes — real data seen
+      // in this VOB) produces an EMPTY base64 body, and without an explicit
+      // terminator that's indistinguishable from "the BEGIN marker for the
+      // next file was never reached" (a true miss) — both would otherwise
+      // just look like "nothing between this marker and the next one."
+      const script = remaining
+        .map((p, i) => `echo "===BEGIN:${i}==="; base64 "${p}" 2>&1; echo "===END:${i}==="`)
+        .join('; ');
+      const cmd = `/bin/sh -c '${envPrefix} ${script}'`;
+      const { buffer } = await execSSHBuffer(handle.conn, cmd, Math.max(20000, remaining.length * 400));
+      const out = buffer.toString('utf8');
+
+      const stillMissing = [];
+      for (let idx = 0; idx < remaining.length; idx++) {
+        const absolutePath = remaining[idx];
+        const beginTag = `===BEGIN:${idx}===`;
+        const endTag = `===END:${idx}===`;
+        const beginPos = out.indexOf(beginTag);
+        const endPos = beginPos === -1 ? -1 : out.indexOf(endTag, beginPos + beginTag.length);
+        if (beginPos === -1 || endPos === -1) {
+          // Marker pair never completed for this index — the exec likely
+          // errored/timed out partway through the batch, not a per-file miss.
+          stillMissing.push(absolutePath);
+          continue;
+        }
+        const body = out.slice(beginPos + beginTag.length, endPos).replace(/^\n+|\n+$/g, '');
+        if (/No such file or directory|not a registered VOB tag/.test(body)) {
+          stillMissing.push(absolutePath);
+          continue;
+        }
+        if (body === '') {
+          // Real empty file (0 bytes) — not a miss.
+          result.set(absolutePath, '');
+          continue;
+        }
+        try {
+          result.set(absolutePath, smartDecode(Buffer.from(body, 'base64')));
+        } catch (e) {
+          stillMissing.push(absolutePath);
+        }
+      }
+      remaining = stillMissing;
+    } catch (err) {
+      attemptedErrors.push(`${server.host}: ${err.message}`);
+    } finally {
+      if (handle) { try { handle.release(); } catch (e) {} }
+    }
+  }
+
+  // Anything never resolved on any server is reported as a miss (null) —
+  // same contract as a thrown/caught per-file failure in the non-batch path,
+  // left to the caller (compareVobsFull) to record under filesSkipped.
+  for (const p of remaining) result.set(p, null);
+  return result;
+}

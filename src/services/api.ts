@@ -572,6 +572,10 @@ export interface VobCompareFullFile {
   // to check byte-equality (see compareVobsFull's comment) — shown as "같은
   // 크기(바이너리, 내용 확인 불가)" rather than silently treated as identical.
   isBinarySameSize?: boolean;
+  // Same size on both sides but over compareVobsFull's source-file size cap
+  // (2MB) — these are generated data dumps rather than reviewable code, so
+  // content is never fetched for them either, same rationale as isBinarySameSize.
+  isTooLargeSameSize?: boolean;
   a: { absolutePath: string | null; size?: number; content?: string };
   b: { absolutePath: string | null; size?: number; content?: string };
 }

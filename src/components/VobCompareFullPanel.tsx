@@ -53,6 +53,11 @@ const CompareFullTreeBadge: React.FC<{ file: VobCompareFullFile }> = ({ file: f 
         같은 크기(바이너리)
       </span>
     )}
+    {f.isTooLargeSameSize && (
+      <span className="px-1.5 py-0.2 rounded border bg-slate-800 border-slate-700 text-slate-400">
+        같은 크기(파일 크기 초과)
+      </span>
+    )}
   </div>
 );
 
