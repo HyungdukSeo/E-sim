@@ -2211,10 +2211,27 @@ function fullCompareCacheKey(vobA, vobB) {
   return `${x}__${y}`;
 }
 
+// This cache's correctness depends entirely on mtime comparisons catching
+// every real change — fine for ClearCase's own writes, but a cache entry
+// saved before, say, a clock skew, a restored/rebased VOB, or any write path
+// that doesn't bump mtime the way expected would silently serve a stale
+// verdict forever since there was no other expiry. Capping entries at 24h
+// bounds how long such a blind spot could go unnoticed, while still letting
+// same-day repeat compares (the common case) skip almost all content
+// fetches exactly as before.
+const FULL_COMPARE_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 function loadFullCompareCache(vobA, vobB) {
   const file = path.join(FULL_COMPARE_CACHE_DIR, `${fullCompareCacheKey(vobA, vobB)}.json`);
   try {
-    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const savedAt = data.savedAt ? Date.parse(data.savedAt) : NaN;
+      if (!isNaN(savedAt) && Date.now() - savedAt > FULL_COMPARE_CACHE_MAX_AGE_MS) {
+        return { entries: {} };
+      }
+      return data;
+    }
   } catch (e) {}
   return { entries: {} }; // relativePath -> { sizeA, sizeB, mtimeA, mtimeB, identical }
 }
@@ -2227,6 +2244,26 @@ function saveFullCompareCache(vobA, vobB, data) {
   } catch (e) {
     console.warn('[FullCompareCache] Failed to save:', e.message);
   }
+  sweepStaleFullCompareCache();
+}
+
+// No standalone timer/cron for this — a full compare (the only thing that
+// writes to this directory) is infrequent enough that piggybacking the sweep
+// on every save keeps the dir bounded without adding a background job to
+// reason about. mtime (file write time), not savedAt inside the JSON, is
+// used here so a file that somehow has no/garbled savedAt still ages out.
+function sweepStaleFullCompareCache() {
+  try {
+    const now = Date.now();
+    for (const name of fs.readdirSync(FULL_COMPARE_CACHE_DIR)) {
+      if (!name.endsWith('.json')) continue;
+      const fp = path.join(FULL_COMPARE_CACHE_DIR, name);
+      try {
+        const stat = fs.statSync(fp);
+        if (now - stat.mtimeMs > FULL_COMPARE_CACHE_MAX_AGE_MS) fs.unlinkSync(fp);
+      } catch (e) {}
+    }
+  } catch (e) {}
 }
 
 /**
@@ -2235,7 +2272,7 @@ function saveFullCompareCache(vobA, vobB, data) {
  * makes this feasible on VOBs with tens of thousands of files.
  */
 export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
-  const { fetchVobFileListingSSH, readLiveFileContentSSH } = await import('./ssh.js');
+  const { fetchVobFileListingSSH, readLiveFileContentsBatchSSH, readLiveFileContentSSH } = await import('./ssh.js');
 
   if (typeof options.onProgress === 'function') {
     try { options.onProgress({ phase: 'listing', done: 0, total: 0 }); } catch (_) {}
@@ -2318,6 +2355,26 @@ export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
       continue;
     }
 
+    // Same-size pair that's huge by TEXT-diff standards even though its
+    // extension isn't in BINARY_FILE_RE — these are real VOBs' generated
+    // data dumps (seen in practice: multi-MB .dat/.RESULT catalog exports
+    // that are nominally "text" but aren't source anyone reviews line by
+    // line). Treated exactly like the same-size-binary case above: "can't
+    // tell, no content comparison" rather than spending an SSH content fetch
+    // (and, for truly oversized ones, risking execSSHBuffer's 25MB ceiling)
+    // on something that was never going to render as a meaningful code diff.
+    const SOURCE_FILE_SIZE_CAP = 2 * 1024 * 1024;
+    if (metaA.size > SOURCE_FILE_SIZE_CAP) {
+      results.push({
+        filePath: relativePath,
+        fileName,
+        isTooLargeSameSize: true,
+        a: { absolutePath: metaA.absolutePath, size: metaA.size },
+        b: { absolutePath: metaB.absolutePath, size: metaB.size }
+      });
+      continue;
+    }
+
     // Same size: check whether this exact pairing was already resolved by a
     // previous full compare (mtimes on both sides unchanged since then).
     const cached = cacheEntries[relativePath];
@@ -2339,23 +2396,58 @@ export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
     toFetch.push({ relativePath, fileName, metaA, metaB });
   }
 
-  const batchSize = Math.max(1, sshPool.maxPerHost || 3);
+  // Batched over BOTH files-per-round-trip (readLiveFileContentsBatchSSH packs
+  // many paths into one SSH exec) AND concurrent connections (sshPool.maxPerHost
+  // parallel execs at once) — previously this fetched content with one SSH exec
+  // PER FILE PER SIDE (2 execs/file), which dominated runtime on VOB pairs with
+  // many same-size-but-changed files since each exec pays its own channel-open
+  // round-trip regardless of file size. A chunk is capped on TWO axes: file
+  // count (FILES_PER_EXEC, so the command string itself can't get unwieldy)
+  // and total raw bytes (CHUNK_BYTE_CAP) — execSSHBuffer hard-fails an exec
+  // whose combined stdout exceeds 25MB, and base64 inflates size by ~1.33x,
+  // so a cluster of same-directory files that are each modest but numerous
+  // (confirmed in practice: 25 files around 80KB each, all under one VOB's
+  // db-alter directory, summed to ~20MB raw / ~27MB base64'd and silently
+  // dropped the ENTIRE chunk as "missing" once that ceiling was hit) would
+  // otherwise overflow it even while comfortably under the file-count cap.
+  const FILES_PER_EXEC = 40;
+  const CHUNK_BYTE_CAP = 8 * 1024 * 1024; // stays well under the 25MB exec ceiling after base64's ~1.33x inflation
+  // Nothing in toFetch should exceed SOURCE_FILE_SIZE_CAP (2MB) any more —
+  // anything bigger was already diverted to isTooLargeSameSize above — so in
+  // practice hugeFiles is always empty today. Kept as a backstop rather than
+  // removed: if SOURCE_FILE_SIZE_CAP is ever raised past CHUNK_BYTE_CAP, a
+  // single oversized file could still land here and would otherwise either
+  // form a lone chunk risking the 25MB ceiling once base64'd, or force every
+  // batch containing it to break early — this routes it to the original
+  // un-batched path instead, which base64-encodes nothing and so tolerates
+  // up to execSSHBuffer's full 25MB raw ceiling.
+  const hugeFiles = toFetch.filter(f => Math.max(f.metaA.size, f.metaB.size) > CHUNK_BYTE_CAP);
+  const batchable = toFetch.filter(f => Math.max(f.metaA.size, f.metaB.size) <= CHUNK_BYTE_CAP);
+  // Each chunk below acquires TWO SSH pool connections at once — one for
+  // vobA's content fetch, one for vobB's — so chunk parallelism must stay
+  // within maxPerHost connections PER SIDE, not per chunk. Most VOB pairs
+  // live on different servers, where that's fine as-is (each side draws from
+  // its own host's pool). But vobA and vobB are often the same host (sibling
+  // release branches of the same subsystem, same ClearCase server) — there,
+  // `maxPerHost` concurrent chunks means 2x `maxPerHost` simultaneous
+  // acquire() calls hitting that ONE host's pool, which only ever grants
+  // `maxPerHost` at a time. Confirmed by direct measurement: 10 concurrent
+  // chunks (my sshPool.maxPerHost) against two same-host VOBs took 7.2s for
+  // 800 files (110 files/s) from pool queuing/connection churn, vs 0.4s
+  // (1087 files/s) once concurrency was halved to actually fit the pool.
+  const sameHost = listingA.serverHost && listingA.serverHost === listingB.serverHost;
+  const concurrency = Math.max(1, Math.floor((sshPool.maxPerHost || 3) / (sameHost ? 2 : 1)));
   let done = 0;
   const total = toFetch.length;
   if (typeof options.onProgress === 'function') {
     try { options.onProgress({ phase: 'comparing', done: 0, total }); } catch (_) {}
   }
 
-  for (let start = 0; start < toFetch.length; start += batchSize) {
-    const batch = toFetch.slice(start, start + batchSize);
-    const batchResults = await Promise.all(
-      batch.map(async ({ relativePath, fileName, metaA, metaB }) => {
+  for (let hStart = 0; hStart < hugeFiles.length; hStart += concurrency) {
+    const hugeBatch = hugeFiles.slice(hStart, hStart + concurrency);
+    const hugeResults = await Promise.all(
+      hugeBatch.map(async ({ relativePath, fileName, metaA, metaB }) => {
         try {
-          // The full listing already resolved each side's absolute LIVE path
-          // (the view's current checked-out content, no @@/branch/N version
-          // suffix needed) — read it directly rather than going through the
-          // CR-oriented version-suffix helpers, which assume a checkinLog to
-          // resolve a branch/version from and don't apply here.
           const [contentA, contentB] = await Promise.all([
             readLiveFileContentSSH(sshServers, metaA.absolutePath, listingA.serverHost),
             readLiveFileContentSSH(sshServers, metaB.absolutePath, listingB.serverHost)
@@ -2375,9 +2467,72 @@ export async function compareVobsFull(vobA, vobB, sshServers, options = {}) {
         }
       })
     );
-    const newFiles = batchResults.filter(Boolean);
+    results.push(...hugeResults.filter(Boolean));
+    done += hugeBatch.length;
+    if (typeof options.onProgress === 'function') {
+      try { options.onProgress({ phase: 'comparing', done, total }); } catch (_) {}
+    }
+  }
+
+  for (let start = 0; start < batchable.length; ) {
+    const megaBatch = [];
+    while (start < batchable.length && megaBatch.length < FILES_PER_EXEC * concurrency) {
+      megaBatch.push(batchable[start++]);
+    }
+    const chunks = [];
+    let cur = [];
+    let curBytes = 0;
+    for (const item of megaBatch) {
+      const itemBytes = item.metaA.size + item.metaB.size;
+      if (cur.length > 0 && (cur.length >= FILES_PER_EXEC || curBytes + itemBytes > CHUNK_BYTE_CAP)) {
+        chunks.push(cur);
+        cur = [];
+        curBytes = 0;
+      }
+      cur.push(item);
+      curBytes += itemBytes;
+    }
+    if (cur.length > 0) chunks.push(cur);
+
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunk) => {
+        // The full listing already resolved each side's absolute LIVE path
+        // (the view's current checked-out content, no @@/branch/N version
+        // suffix needed) — read it directly rather than going through the
+        // CR-oriented version-suffix helpers, which assume a checkinLog to
+        // resolve a branch/version from and don't apply here.
+        const pathsA = chunk.map(c => c.metaA.absolutePath);
+        const pathsB = chunk.map(c => c.metaB.absolutePath);
+        const [contentMapA, contentMapB] = await Promise.all([
+          readLiveFileContentsBatchSSH(sshServers, pathsA, listingA.serverHost),
+          readLiveFileContentsBatchSSH(sshServers, pathsB, listingB.serverHost)
+        ]);
+
+        const out = [];
+        for (const { relativePath, fileName, metaA, metaB } of chunk) {
+          const contentA = contentMapA.get(metaA.absolutePath);
+          const contentB = contentMapB.get(metaB.absolutePath);
+          if (contentA == null || contentB == null) {
+            filesSkipped.push({ filePath: relativePath, error: '파일 내용을 가져오지 못했습니다.' });
+            continue;
+          }
+          const identical = contentA === contentB;
+          newCacheEntries[relativePath] = { sizeA: metaA.size, sizeB: metaB.size, mtimeA: metaA.mtime, mtimeB: metaB.mtime, identical };
+          if (identical) continue;
+          out.push({
+            filePath: relativePath,
+            fileName,
+            a: { absolutePath: metaA.absolutePath, size: metaA.size, content: contentA },
+            b: { absolutePath: metaB.absolutePath, size: metaB.size, content: contentB }
+          });
+        }
+        return out;
+      })
+    );
+
+    const newFiles = chunkResults.flat();
     results.push(...newFiles);
-    done += batch.length;
+    done += megaBatch.length;
     if (typeof options.onProgress === 'function') {
       try { options.onProgress({ phase: 'comparing', done, total, newFiles }); } catch (_) {}
     }
