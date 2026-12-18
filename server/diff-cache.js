@@ -2025,8 +2025,10 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
       // /main/4 checkin date, which reads as if a stale version was used
       // even though the content fetched below is actually /main/5's.
       let liveDetail = null;
+      let effectiveViews = null;
       try {
         const historyRes = await fetchFileVersionHistorySSH(sshServers, info.filePath, info.checkinLog, { priority: 'normal' });
+        effectiveViews = historyRes.effectiveViews || null;
         if (historyRes.ok && typeof historyRes.latestVersion === 'number' && historyRes.latestVersion > targetVersion) {
           targetVersion = historyRes.latestVersion;
           liveDetail = historyRes.details?.[targetVersion] || null;
@@ -2034,7 +2036,10 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
       } catch (_) {
         // lshistory lookup failed — fall back to the CR-attributed version rather than failing the whole comparison
       }
-      const res = await fetchFileVersionsSSH(sshServers, info.filePath, info.checkinLog, [targetVersion], { priority: 'normal' });
+      // Reuses the view(s) just found above — same file, same server, so the
+      // view can't have changed between these two calls — to skip
+      // fetchFileVersionsSSH's own otherwise-identical probe+startview round-trip.
+      const res = await fetchFileVersionsSSH(sshServers, info.filePath, info.checkinLog, [targetVersion], { priority: 'normal', effectiveViews });
       const match = res.results?.find(r => r.version === targetVersion);
       if (!match) return null;
       return {
@@ -2065,7 +2070,9 @@ export async function compareVobs(vobA, vobB, allCrs, sshServers, options = {}) 
     try {
       const historyRes = await fetchFileVersionHistorySSH(sshServers, absolutePath, '', { priority: 'normal' });
       if (!historyRes.ok || historyRes.latestVersion === null || historyRes.latestVersion === undefined) return null;
-      const res = await fetchFileVersionsSSH(sshServers, absolutePath, '', [historyRes.latestVersion], { priority: 'normal' });
+      // Reuses the view fetchFileVersionHistorySSH just found for this exact
+      // file/server, skipping fetchFileVersionsSSH's own duplicate probe.
+      const res = await fetchFileVersionsSSH(sshServers, absolutePath, '', [historyRes.latestVersion], { priority: 'normal', effectiveViews: historyRes.effectiveViews || null });
       const match = res.results?.find(r => r.version === historyRes.latestVersion);
       return match
         ? { content: match.content, base64: match.base64, byteLength: match.byteLength, isDirectory: match.isDirectory, version: historyRes.latestVersion, absolutePath }
