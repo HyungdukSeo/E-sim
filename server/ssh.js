@@ -635,7 +635,11 @@ export async function fetchFileVersionHistorySSH(configOrServers, filePath, chec
         latestVersion: versions[versions.length - 1],
         details: Object.fromEntries(detail),
         serverHost: server.host,
-        serverName: server.name || server.host
+        serverName: server.name || server.host,
+        // Handed back so a caller fetching this same file's content right
+        // after (e.g. compareVobs) can skip fetchFileVersionsSSH's own
+        // identical view probe via options.effectiveViews.
+        effectiveViews
       };
     } catch (err) {
       attemptedErrors.push(`${serverLabel}: ${err.message}`);
@@ -687,16 +691,29 @@ export async function fetchFileVersionsSSH(configOrServers, filePath, checkinLog
     try {
       const { vobSubPath, branchPath, uniqueViews } = resolveVobSubPath(filePath, checkinLog, server);
 
-      // Probe on its own connection, released immediately — holding it through
-      // the version fetches below would burn one of the pool's few slots for
-      // no reason and make the queueing math below worse.
-      const probeHandle = await sshPool.acquire(server, { priority: options.priority || 'normal', timeout: 15000 });
-      let effectiveViews;
-      try {
-        effectiveViews = await probeEffectiveViews(probeHandle.conn, vobSubPath, uniqueViews);
-        await execSSHBuffer(probeHandle.conn, `/bin/sh -c 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:$PATH; cleartool startview "${effectiveViews[0]}" 2>/dev/null || true'`, 2500);
-      } finally {
-        try { probeHandle.release(); } catch (e) {}
+      // A caller that already probed this exact file/server combo (e.g.
+      // compareVobs's fetchAttributedSide, right after calling
+      // fetchFileVersionHistorySSH for the same file) can pass its result
+      // here to skip this second, identical probe+startview round-trip —
+      // the view never changes between the two calls for the same file, so
+      // redoing it just doubles SSH round-trips for no new information.
+      // Only trusted for the FIRST server tried (i === 0): the passed-in
+      // value was resolved against whichever server fetchFileVersionHistorySSH
+      // happened to succeed on, which for a healthy primary server is this
+      // same one — but if this loop has fallen through to a different
+      // (fallback) server, that view may not apply there, so re-probe fresh.
+      let effectiveViews = i === 0 ? options.effectiveViews : null;
+      if (!effectiveViews) {
+        // Probe on its own connection, released immediately — holding it through
+        // the version fetches below would burn one of the pool's few slots for
+        // no reason and make the queueing math below worse.
+        const probeHandle = await sshPool.acquire(server, { priority: options.priority || 'normal', timeout: 15000 });
+        try {
+          effectiveViews = await probeEffectiveViews(probeHandle.conn, vobSubPath, uniqueViews);
+          await execSSHBuffer(probeHandle.conn, `/bin/sh -c 'export PATH=/usr/atria/bin:/opt/rational/clearcase/bin:$PATH; cleartool startview "${effectiveViews[0]}" 2>/dev/null || true'`, 2500);
+        } finally {
+          try { probeHandle.release(); } catch (e) {}
+        }
       }
 
       // Fetch versions in batches sized to the pool's actual per-host capacity

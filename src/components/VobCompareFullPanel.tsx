@@ -14,7 +14,8 @@ import {
   ChevronRight,
   ChevronDown,
   List,
-  FolderTree
+  FolderTree,
+  Clock
 } from 'lucide-react';
 import {
   startVobCompareFull,
@@ -27,6 +28,7 @@ import { SSHConfig } from '../types/cr';
 import { WhitespaceMode } from '../utils/diffAligner';
 import { CompareTreeNode, buildCompareTree, sortedChildKeys, countTreeFiles } from '../utils/compareTree';
 import { isBinaryFile } from '../utils/fileUtils';
+import { formatDuration, formatElapsedClock } from '../utils/formatDuration';
 
 interface VobCompareFullPanelProps {
   vobA: string;
@@ -126,6 +128,8 @@ const CompareFullTreeNodeItem: React.FC<{
 export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, vobB, vobsReady, sshConfig }) => {
   const [comparing, setComparing] = useState(false);
   const [progress, setProgress] = useState<{ phase: string; done: number; total: number } | null>(null);
+  const [compareElapsedMs, setCompareElapsedMs] = useState<number | null>(null);
+  const compareStartRef = useRef<number | null>(null);
   const [files, setFiles] = useState<VobCompareFullFile[]>([]);
   const [filesSkipped, setFilesSkipped] = useState<Array<{ filePath: string; error: string }>>([]);
   const [compareError, setCompareError] = useState<string | null>(null);
@@ -157,6 +161,16 @@ export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, 
     return () => { pollStopRef.current = true; };
   }, []);
 
+  // Live 00:00:00 counter while comparing=true — ticks once a second purely
+  // to re-render; the actual elapsed value is always recomputed from
+  // compareStartRef so it stays correct even if a tick is delayed/dropped.
+  const [liveTick, setLiveTick] = useState(0);
+  useEffect(() => {
+    if (!comparing) return;
+    const id = setInterval(() => setLiveTick(t => t + 1), 1000);
+    return () => clearInterval(id);
+  }, [comparing]);
+
   const handleCompare = async () => {
     if (!vobsReady) return;
     pollStopRef.current = false;
@@ -165,6 +179,8 @@ export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, 
     setProgress(null);
     setFiles([]);
     setFilesSkipped([]);
+    setCompareElapsedMs(null);
+    compareStartRef.current = Date.now();
     try {
       const start = await startVobCompareFull(vobA, vobB, sshConfig, undefined, excludeBinary);
       if (!start.ok) {
@@ -191,6 +207,9 @@ export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, 
     } catch (err: any) {
       setCompareError(err.response?.data?.error || err.message || '서버 오류');
     } finally {
+      if (compareStartRef.current != null) {
+        setCompareElapsedMs(Date.now() - compareStartRef.current);
+      }
       setComparing(false);
     }
   };
@@ -262,11 +281,13 @@ export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, 
           >
             {comparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompareArrows className="w-4 h-4" />}
             {comparing
-              ? progress?.phase === 'listing'
-                ? '비교 중... (전체 파일 목록 조회 중)'
-                : progress && progress.total > 0
-                  ? `비교 중... (${progress.done.toLocaleString()} / ${progress.total.toLocaleString()})`
-                  : '비교 중...'
+              ? `${
+                  progress?.phase === 'listing'
+                    ? '비교 중... (전체 파일 목록 조회 중)'
+                    : progress && progress.total > 0
+                      ? `비교 중... (${progress.done.toLocaleString()} / ${progress.total.toLocaleString()})`
+                      : '비교 중...'
+                } · ${formatElapsedClock(compareStartRef.current != null ? Date.now() - compareStartRef.current : 0)}`
               : '코드 비교 실행'}
           </button>
           <button
@@ -319,6 +340,12 @@ export const VobCompareFullPanel: React.FC<VobCompareFullPanelProps> = ({ vobA, 
                 </span>
               )}
               <span className="text-[11px] font-mono text-slate-500">상이 {files.length.toLocaleString()}개</span>
+              {!comparing && compareElapsedMs != null && (
+                <span className="flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono">
+                  <Clock className="w-3 h-3" />
+                  {formatDuration(compareElapsedMs)} 소요
+                </span>
+              )}
               {filesSkipped.length > 0 && (
                 <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono">
                   {filesSkipped.length}개 조회 실패

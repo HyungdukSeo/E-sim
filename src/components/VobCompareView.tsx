@@ -38,6 +38,7 @@ import {
 import { SideBySideDiffViewer } from './SideBySideDiffViewer';
 import { VobCompareFullPanel } from './VobCompareFullPanel';
 import { FileVersionChainPanel } from './VobHistoryView';
+import { formatDuration, formatElapsedClock } from '../utils/formatDuration';
 import { VobServerStatusWarning } from './VobServerStatusWarning';
 import { CompareTreeNode, buildCompareTree, sortedChildKeys, countTreeFiles } from '../utils/compareTree';
 import { SSHConfig } from '../types/cr';
@@ -270,6 +271,17 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
   const [compareProgress, setCompareProgress] = useState<{ done: number; total: number } | null>(null);
+  const [compareElapsedMs, setCompareElapsedMs] = useState<number | null>(null);
+  const compareStartRef = useRef<number | null>(null);
+  // Live 00:00:00 counter while comparing=true — ticks once a second purely
+  // to re-render; the actual elapsed value is always recomputed from
+  // compareStartRef so it stays correct even if a tick is delayed/dropped.
+  const [liveTick, setLiveTick] = useState(0);
+  useEffect(() => {
+    if (!comparing) return;
+    const id = setInterval(() => setLiveTick(t => t + 1), 1000);
+    return () => clearInterval(id);
+  }, [comparing]);
   const [result, setResult] = useState<{
     totalCompared: number;
     differentCount: number;
@@ -482,6 +494,8 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     setCompareError(null);
     setCompareProgress(null);
     setResult(null);
+    setCompareElapsedMs(null);
+    compareStartRef.current = Date.now();
     // A CR id unchecked for the PREVIOUS vobA/vobB pair must not silently
     // carry over — CR ids are global, so the same id could coincidentally
     // reappear here and get filtered out with no indication why.
@@ -520,6 +534,9 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
     } catch (err: any) {
       setCompareError(err.response?.data?.error || err.message || '서버 오류');
     } finally {
+      if (compareStartRef.current != null) {
+        setCompareElapsedMs(Date.now() - compareStartRef.current);
+      }
       setComparing(false);
     }
   };
@@ -690,9 +707,11 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
             >
               {comparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitCompareArrows className="w-4 h-4" />}
               {comparing
-                ? compareProgress && compareProgress.total > 0
-                  ? `비교 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
-                  : '비교 중... (대상 파일 목록 준비 중)'
+                ? `${
+                    compareProgress && compareProgress.total > 0
+                      ? `비교 중... (${compareProgress.done.toLocaleString()} / ${compareProgress.total.toLocaleString()})`
+                      : '비교 중... (대상 파일 목록 준비 중)'
+                  } · ${formatElapsedClock(compareStartRef.current != null ? Date.now() - compareStartRef.current : 0)}`
                 : '비교 실행'}
             </button>
             <button
@@ -756,6 +775,12 @@ export const VobCompareView: React.FC<VobCompareViewProps> = ({ sshConfig }) => 
               <span className="text-[11px] font-mono text-slate-500">
                 비교 대상 {result!.totalCompared.toLocaleString()}개 중 상이 {result!.differentCount.toLocaleString()}개
               </span>
+              {!comparing && compareElapsedMs != null && (
+                <span className="flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono">
+                  <Clock className="w-3 h-3" />
+                  {formatDuration(compareElapsedMs)} 소요
+                </span>
+              )}
               {result!.filesSkipped.length > 0 && (
                 <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono">
                   {result!.filesSkipped.length}개 조회 실패
